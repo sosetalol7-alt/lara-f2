@@ -10,7 +10,6 @@ import SwiftUI
 import Foundation
 
 // Verified from the 24A446 sptm payload (see research/FINDINGS.md).
-private let SP_GL_H_GLOBAL: UInt64   = 0xfffffff0270921b8   // H = *(this)  (static, un-slid)
 private let SP_H_TTBAT_LOCK: UInt64  = 0x60                 // byte lock
 private let SP_H_SLOT_PTR: UInt64    = 0x78                 // ptr -> 16-byte slots
 private let SP_H_ENABLED: UInt64     = 0x80                 // enabled byte
@@ -22,11 +21,20 @@ private let SP_ST_CTX_ID: UInt64     = 0x18                 // u16 ctx id
 private let SP_ST_TABLE: UInt64      = 0x20                 // 24-byte entries per ctx
 private let SP_ST_IDLE_FLAG: UInt64  = 0x638                // RTK idle: 1 while idle
 private let SP_ST_MISC_FLAG: UInt64  = 0x648                // other RTK/SPTM flag
+private let SP_STATE_MAGIC: UInt64   = 0x4b1d000000000002  // at state+0 and state+8
+
+// Static (unslid) addresses in the 24A446 kernelcache / SPTM image.
+private let SP_KERNEL_DEBUG_HDR_GLOBAL: UInt64 = 0xfffffff007d926b0
+private let SP_SPTM_STATIC_BASE: UInt64        = 0xfffffff027000000
+private let SP_SPTM_H_OFF: UInt64              = 0x921b8
 
 private func spHex(_ v: UInt64) -> String { String(format: "0x%016llx", v) }
 private func spPlausible(_ p: UInt64) -> Bool {
     // kernel/SPTM pointers on this build are 0xfffffff0... or 0xfffffe...
     return p >= 0xffff000000000000
+}
+private func spPageAligned(_ p: UInt64) -> Bool {
+    return p >= 0xffff000000000000 && p < 0xfffffffffffff000 && (p & 0xfff) == 0
 }
 
 final class SptmLabModel: ObservableObject {
@@ -54,21 +62,81 @@ final class SptmLabModel: ObservableObject {
 
         line("=== SPTM Lab baseline (read-only) ===")
         line("ds_is_ready   = \(ds_is_ready())")
-        line("kernel_slide  = \(spHex(ds_get_kernel_slide()))")
+        let slide = ds_get_kernel_slide()
+        line("kernel_slide  = \(spHex(slide))")
         line("kernel_base   = \(spHex(ds_get_kernel_base()))")
         guard ds_is_ready() else {
             line("kernel R/W not ready — run lara's Run Exploit first.")
             return s
         }
 
-        // --- H ---
-        let h = kr(SP_GL_H_GLOBAL)
+        // --- resolve the SPTM image base / H ---
+        // The kernel boot log code reads the SPTM load address from the boot Debug Header:
+        //   root = *(SP_KERNEL_DEBUG_HDR_GLOBAL + kernel_slide)
+        //   hdr  = *(root + 0x60)
+        //   sptm_load = *(hdr + 0x10)
+        // (kernelcache 0xfffffff00a7d0f28..0xfffffff00a7d1090)
         line("")
-        line("[H] *(\(spHex(SP_GL_H_GLOBAL))) = \(spHex(h))")
-        guard spPlausible(h) else {
-            line("H pointer not plausible; baseline aborted.")
+        line("--- SPTM base resolution ---")
+        var candidates: [(String, UInt64)] = []
+
+        let dbgGlobal = SP_KERNEL_DEBUG_HDR_GLOBAL + slide
+        let dbgRoot = kr(dbgGlobal)
+        line("dbg.global(\(spHex(dbgGlobal))) = \(spHex(dbgRoot))")
+        if spPlausible(dbgRoot) {
+            let dbgHdr = kr(dbgRoot + 0x60)
+            line("dbg.hdr(*(root+0x60)) = \(spHex(dbgHdr))")
+            if spPlausible(dbgHdr) {
+                let sptmLoad = kr(dbgHdr + 0x10)
+                line("dbg.sptm(*(hdr+0x10)) = \(spHex(sptmLoad))")
+                if spPageAligned(sptmLoad) {
+                    candidates.append(("debug-header", sptmLoad))
+                }
+            }
+        }
+        let slideBase = SP_SPTM_STATIC_BASE + slide
+        if spPageAligned(slideBase) {
+            candidates.append(("static+kernel_slide", slideBase))
+        }
+        if spPageAligned(SP_SPTM_STATIC_BASE) {
+            candidates.append(("static-unslid", SP_SPTM_STATIC_BASE))
+        }
+
+        var chosenName = ""
+        var chosenBase: UInt64 = 0
+        var h: UInt64 = 0
+        var chosenShared: UInt64 = 0
+        var chosenStateOK = false
+
+        for (name, base) in candidates {
+            let hCandidate = kr(base + SP_SPTM_H_OFF)
+            var note = "H=\(spHex(hCandidate))"
+            if spPlausible(hCandidate) {
+                let sh = kr(hCandidate + SP_H_SHARED_PTR)
+                let m0 = spPlausible(sh) ? kr(sh) : 0
+                let m1 = spPlausible(sh) ? kr(sh + 8) : 0
+                let ok = (m0 == SP_STATE_MAGIC && m1 == SP_STATE_MAGIC)
+                note += " state=\(spHex(sh)) magic=\(spHex(m0))/\(spHex(m1)) \(ok ? "VALID" : "invalid")"
+                if ok && chosenBase == 0 {
+                    chosenName = name
+                    chosenBase = base
+                    h = hCandidate
+                    chosenShared = sh
+                    chosenStateOK = true
+                }
+            }
+            line("  candidate[\(name)] base=\(spHex(base)) \(note)")
+        }
+
+        guard chosenStateOK else {
+            line("no SPTM base candidate produced a valid state_object magic; baseline aborted.")
+            line("(no further reads performed)")
             return s
         }
+        line("using \(chosenName): sptm_load=\(spHex(chosenBase)) slide=\(spHex(chosenBase &- SP_SPTM_STATIC_BASE))")
+
+        line("")
+        line("[H] *(\(spHex(chosenBase + SP_SPTM_H_OFF))) = \(spHex(h))")
 
         line("--- H raw qwords 0x00..0x1b0 ---")
         var off: UInt64 = 0
@@ -81,7 +149,7 @@ final class SptmLabModel: ObservableObject {
         let lockWord   = kr(h + SP_H_TTBAT_LOCK)
         let slotsPtr   = kr(h + SP_H_SLOT_PTR)
         let enabledQ   = kr(h + SP_H_ENABLED)
-        let sharedPtr  = kr(h + SP_H_SHARED_PTR)
+        let sharedPtr  = chosenShared
         let verifyQ    = kr(h + 0x198) // covers 0x1a0 at byte 8
         let verifyByte = kr(h + SP_H_VERIFY_FLAG)
 
