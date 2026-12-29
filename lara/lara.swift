@@ -10,7 +10,7 @@ import UniformTypeIdentifiers
 import Darwin
 
 enum taboptions {
-    case applying, tweaks, files, logs
+    case applying, tweaks, files, logs, sptmlab
 }
 
 var weonadebugbuild_pjbweouttahereexclamationmark: Bool = false
@@ -80,6 +80,12 @@ struct lara: App {
                         }
                         .tag(taboptions.logs)
                 }
+
+                SptmLabView()
+                    .tabItem {
+                        Image(systemName: "cpu")
+                    }
+                    .tag(taboptions.sptmlab)
             }
             .environmentObject(mgr)
             .overlay {
