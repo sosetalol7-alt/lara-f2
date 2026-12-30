@@ -665,7 +665,7 @@ struct SptmLabView: View {
                         Button {
                             model.lockProbe()
                         } label: {
-                            Label("Lock probe 20s", systemImage: "lock")
+                            Label("Lock probe 15s", systemImage: "lock")
                                 .font(.headline)
                         }
                         .buttonStyle(.bordered)
