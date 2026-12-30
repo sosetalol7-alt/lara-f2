@@ -25,9 +25,12 @@ private let SP_ST_MISC_FLAG: UInt64  = 0x648                // other RTK/SPTM fl
 private let SP_STATE_MAGIC: UInt64   = 0x4b1d000000000002  // at state+0 and state+8
 
 // Static (unslid) addresses in the 24A446 kernelcache / SPTM image.
+// The SPTM Mach-O's first segment (__TEXT) is based at 0xfffffff027004000
+// (file offset 0); 0xfffffff027000000 is only a convenient reference base.
 private let SP_KERNEL_DEBUG_HDR_GLOBAL: UInt64 = 0xfffffff007d926b0
-private let SP_SPTM_STATIC_BASE: UInt64        = 0xfffffff027000000
-private let SP_SPTM_H_OFF: UInt64              = 0x921b8
+private let SP_SPTM_MACHO_BASE: UInt64         = 0xfffffff027004000
+private let SP_SPTM_REF_BASE: UInt64           = 0xfffffff027000000
+private let SP_SPTM_H_OFF: UInt64              = 0x921b8   // relative to REF_BASE (0x8e1b8 from Mach-O base)
 
 private func spHex(_ v: UInt64) -> String { String(format: "0x%016llx", v) }
 private func spPlausible(_ p: UInt64) -> Bool {
@@ -91,16 +94,25 @@ final class SptmLabModel: ObservableObject {
                 let sptmLoad = kr(dbgHdr + 0x10)
                 line("dbg.sptm(*(hdr+0x10)) = \(spHex(sptmLoad))")
                 if spPageAligned(sptmLoad) {
-                    candidates.append(("debug-header", sptmLoad))
+                    // sptm_load is the Mach-O __TEXT load address (0xfffffff027004000 + sptm_slide).
+                    // The disassembly/reference base 0xfffffff027000000 is 0x4000 below that.
+                    if sptmLoad >= SP_SPTM_MACHO_BASE - SP_SPTM_REF_BASE {
+                        let machoRef = sptmLoad &- (SP_SPTM_MACHO_BASE - SP_SPTM_REF_BASE)
+                        if spPageAligned(machoRef) {
+                            candidates.append(("debug-header-macho", machoRef))
+                        }
+                    }
+                    // Also try sptm_load as-is in case the boot header stores the region base.
+                    candidates.append(("debug-header-region", sptmLoad))
                 }
             }
         }
-        let slideBase = SP_SPTM_STATIC_BASE + slide
+        let slideBase = SP_SPTM_REF_BASE + slide
         if spPageAligned(slideBase) {
             candidates.append(("static+kernel_slide", slideBase))
         }
-        if spPageAligned(SP_SPTM_STATIC_BASE) {
-            candidates.append(("static-unslid", SP_SPTM_STATIC_BASE))
+        if spPageAligned(SP_SPTM_REF_BASE) {
+            candidates.append(("static-unslid", SP_SPTM_REF_BASE))
         }
 
         var chosenName = ""
@@ -134,7 +146,7 @@ final class SptmLabModel: ObservableObject {
             line("(no further reads performed)")
             return s
         }
-        line("using \(chosenName): sptm_load=\(spHex(chosenBase)) slide=\(spHex(chosenBase &- SP_SPTM_STATIC_BASE))")
+        line("using \(chosenName): ref_base=\(spHex(chosenBase)) slide_rel_ref=\(spHex(chosenBase &- SP_SPTM_REF_BASE))")
 
         line("")
         line("[H] *(\(spHex(chosenBase + SP_SPTM_H_OFF))) = \(spHex(h))")
@@ -151,15 +163,15 @@ final class SptmLabModel: ObservableObject {
         let slotsPtr   = kr(h + SP_H_SLOT_PTR)
         let enabledQ   = kr(h + SP_H_ENABLED)
         let sharedPtr  = chosenShared
-        let verifyQ    = kr(h + 0x198) // covers 0x1a0 at byte 8
-        let verifyByte = kr(h + SP_H_VERIFY_FLAG)
+        let verifyQ    = kr(h + SP_H_VERIFY_FLAG)
+        let verifyByte = verifyQ & 0xff
 
         line("")
         line("ttbat_lock(H+0x60)  = \(spHex(lockWord))")
         line("slots_ptr(H+0x78)   = \(spHex(slotsPtr))")
         line("enabled qword(H+0x80) = \(spHex(enabledQ))")
         line("shared_state(H+0x138) = \(spHex(sharedPtr))")
-        line("verify(H+0x1a0)     = \(spHex(verifyByte))  (q@198=\(spHex(verifyQ)))")
+        line("verify(H+0x1a0 qword) = \(spHex(verifyQ))  byte=\(spHex(verifyByte))")
 
         // --- slots ---
         if spPlausible(slotsPtr) {
@@ -197,13 +209,12 @@ final class SptmLabModel: ObservableObject {
         line("state.misc   (u8  @+0x648) = \(spHex(miscByte))")
 
         line("")
-        line("--- per-ctx entries: state+0x20+24*i (3 qwords) + H counted bytes @0x82 ---")
-        let counters = kr(h + SP_H_COUNTERS)
+        line("--- per-ctx entries: state+0x20+24*i (3 qwords) + H counter bytes @0x82+2*i ---")
         for i in 0..<16 {
             let a = sharedPtr + SP_ST_TABLE + UInt64(i) * 24
             let w0 = kr(a), w1 = kr(a + 8), w2 = kr(a + 16)
-            let c = (counters >> UInt64(i * 8)) & 0xff
-            line(String(format: "  ctx[%02d] ctr=%02llx  e0=%@ e1=%@ e2=%@", i, c, spHex(w0), spHex(w1), spHex(w2)))
+            let cq = kr(h + SP_H_COUNTERS + UInt64(2 * i))
+            line(String(format: "  ctx[%02d] ctr=%02llx/%02llx  e0=%@ e1=%@ e2=%@", i, cq & 0xff, (cq >> 8) & 0xff, spHex(w0), spHex(w1), spHex(w2)))
         }
 
         line("")
