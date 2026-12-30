@@ -33,6 +33,10 @@ static kern_return_t (*sp_IOConnectCallMethod)(sp_io_connect_t, uint32_t,
                                                uint64_t *, uint32_t *,
                                                void *, size_t *) = NULL;
 static kern_return_t (*sp_IOObjectRelease)(sp_io_object_t) = NULL;
+static kern_return_t (*sp_IOServiceGetMatchingServices)(mach_port_t, CFDictionaryRef, sp_io_object_t *) = NULL;
+static sp_io_object_t (*sp_IOIteratorNext)(sp_io_object_t) = NULL;
+static kern_return_t (*sp_IORegistryEntryGetName)(sp_io_object_t, char *) = NULL;
+static CFTypeRef (*sp_IORegistryEntryCreateCFProperty)(sp_io_object_t, CFStringRef, CFAllocatorRef, uint32_t) = NULL;
 
 static int sp_load_iokit(void) {
     if (g_sp_iokit) return 1;
@@ -44,6 +48,10 @@ static int sp_load_iokit(void) {
     sp_IOServiceClose = dlsym(g_sp_iokit, "IOServiceClose");
     sp_IOConnectCallMethod = dlsym(g_sp_iokit, "IOConnectCallMethod");
     sp_IOObjectRelease = dlsym(g_sp_iokit, "IOObjectRelease");
+    sp_IOServiceGetMatchingServices = dlsym(g_sp_iokit, "IOServiceGetMatchingServices");
+    sp_IOIteratorNext = dlsym(g_sp_iokit, "IOIteratorNext");
+    sp_IORegistryEntryGetName = dlsym(g_sp_iokit, "IORegistryEntryGetName");
+    sp_IORegistryEntryCreateCFProperty = dlsym(g_sp_iokit, "IORegistryEntryCreateCFProperty");
     return sp_IOServiceMatching && sp_IOServiceGetMatchingService && sp_IOServiceOpen &&
            sp_IOServiceClose && sp_IOConnectCallMethod && sp_IOObjectRelease;
 }
@@ -294,6 +302,74 @@ NSString * _Nullable uat_gpu_lifecycle_probe_run(double seconds) {
     if (seconds > 12.0) seconds = 12.0;
     @autoreleasepool {
         return sp_run_lifecycle_locked(seconds);
+    }
+}
+
+NSString * _Nullable uat_io_service_inventory(void) {
+    @autoreleasepool {
+        NSMutableString *r = [NSMutableString string];
+        [r appendString:@"=== IOKit registry inventory (read-only) ===\n"];
+        if (!sp_load_iokit() || !sp_IOServiceGetMatchingServices || !sp_IOIteratorNext || !sp_IORegistryEntryGetName) {
+            [r appendString:@"IOKit symbols unavailable\n"];
+            return r;
+        }
+        const char *classes[] = {
+            "AppleSmartIO2", "AppleT8110DART", "IODARTMapperNub", "IODARTMapper", "IODART",
+            "AppleDCP", "AppleMobileDispH16P-DCP", "IOMobileFramebuffer", "AppleCLCD",
+            "IOGPU", "AGXAccelerator", NULL
+        };
+        for (int ci = 0; classes[ci]; ci++) {
+            CFMutableDictionaryRef match = sp_IOServiceMatching(classes[ci]);
+            if (!match) continue;
+            sp_io_object_t iter = MACH_PORT_NULL;
+            kern_return_t kr = sp_IOServiceGetMatchingServices(MACH_PORT_NULL, match, &iter);
+            int count = 0;
+            [r appendFormat:@"[%s] matching_services_kr=0x%08x count=", classes[ci], (uint32_t)kr];
+            if (kr == KERN_SUCCESS && iter != MACH_PORT_NULL) {
+                sp_io_object_t svc = MACH_PORT_NULL;
+                while ((svc = sp_IOIteratorNext(iter)) != MACH_PORT_NULL) {
+                    count++;
+                    if (count <= 4) {
+                        char name[128] = {0};
+                        if (sp_IORegistryEntryGetName) sp_IORegistryEntryGetName(svc, name);
+                        [r appendFormat:@"\n  %d: name=%s", count, name[0] ? name : "?"];
+                        if (sp_IORegistryEntryCreateCFProperty) {
+                            const char *keys[] = {"IOClass", "IOUserClientClass", NULL};
+                            for (int ki = 0; keys[ki]; ki++) {
+                                CFTypeRef prop = NULL;
+                                CFStringRef key = CFStringCreateWithCString(kCFAllocatorDefault, keys[ki], kCFStringEncodingUTF8);
+                                if (key) {
+                                    prop = sp_IORegistryEntryCreateCFProperty(svc, key, kCFAllocatorDefault, 0);
+                                    CFRelease(key);
+                                    if (prop) {
+                                        if (CFGetTypeID(prop) == CFStringGetTypeID()) {
+                                            char val[160] = {0};
+                                            CFStringGetCString((CFStringRef)prop, val, sizeof(val), kCFStringEncodingUTF8);
+                                            [r appendFormat:@" %s=%s", keys[ki], val];
+                                        }
+                                        CFRelease(prop);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (strcmp(classes[ci], "AppleSmartIO2") == 0) {
+                        uint32_t types[] = {0, 1};
+                        for (int ti = 0; ti < 2; ti++) {
+                            sp_io_connect_t conn = MACH_PORT_NULL;
+                            kern_return_t okr = sp_IOServiceOpen(svc, mach_task_self(), types[ti], &conn);
+                            [r appendFormat:@" open(type=%u)=0x%08x", types[ti], (uint32_t)okr];
+                            if (okr == KERN_SUCCESS && conn != MACH_PORT_NULL && sp_IOServiceClose) sp_IOServiceClose(conn);
+                        }
+                    }
+                    sp_IOObjectRelease(svc);
+                }
+                sp_IOObjectRelease(iter);
+            }
+            [r appendFormat:@"\n  total=%d\n", count];
+        }
+        [r appendString:@"=== end IOKit inventory ===\n"];
+        return r;
     }
 }
 

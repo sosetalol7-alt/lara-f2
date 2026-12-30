@@ -17,4 +17,7 @@ FOUNDATION_EXPORT NSString * _Nullable uat_gpu_probe_run(double seconds);
 /// lifecycle churn to try to exercise IOUAT context teardown / EP10-EP11 paths.
 FOUNDATION_EXPORT NSString * _Nullable uat_gpu_lifecycle_probe_run(double seconds);
 
+/// Read-only IOKit registry inventory for DART/SmartIO/display service classes.
+FOUNDATION_EXPORT NSString * _Nullable uat_io_service_inventory(void);
+
 NS_ASSUME_NONNULL_END

@@ -193,6 +193,19 @@ final class SptmLabModel: ObservableObject {
         }
     }
 
+    func ioKitInventory() {
+        if busy { return }
+        busy = true
+        output = "enumerating IOKit services (read-only)..."
+        DispatchQueue.global(qos: .userInitiated).async {
+            let text = uat_io_service_inventory() ?? "uat_io_service_inventory returned nil"
+            DispatchQueue.main.async {
+                self.output = text
+                self.busy = false
+            }
+        }
+    }
+
     // Experimental stale-GPU-translation canary:
     // mmap-backed MTLBuffer (bytesNoCopy), long-running compute write, munmap the
     // backing while the command buffer is in flight, allocate fresh pages with a
@@ -976,6 +989,14 @@ struct SptmLabView: View {
                             model.gpuStaleTest()
                         } label: {
                             Label("GPU stale test", systemImage: "memorychip")
+                                .font(.headline)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(model.busy)
+                        Button {
+                            model.ioKitInventory()
+                        } label: {
+                            Label("IOKit inventory", systemImage: "list.bullet")
                                 .font(.headline)
                         }
                         .buttonStyle(.bordered)
