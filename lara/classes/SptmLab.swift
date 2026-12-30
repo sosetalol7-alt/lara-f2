@@ -219,6 +219,32 @@ final class SptmLabModel: ObservableObject {
         }
     }
 
+    // IOKit userclient open/close lifecycle churn concurrent with the fast sampler.
+    // Tries to exercise context-GART teardown / EP10-EP11 context-ID paths.
+    func iokitLifecycleSample() {
+        if busy || !canSample || hAddr == 0 || stateAddr == 0 { return }
+        busy = true
+        output = "IOKit lifecycle churn + fast sampler..."
+        let h = hAddr
+        let st = stateAddr
+        DispatchQueue.global(qos: .userInitiated).async {
+            var iokitReport = ""
+            let sem = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .userInitiated).async {
+                usleep(700_000)
+                iokitReport = uat_gpu_lifecycle_probe_run(6.0) ?? "uat_gpu_lifecycle_probe_run returned nil"
+                sem.signal()
+            }
+            let text = self.collectFast(h: h, st: st, duration: 9.0, headerNote: " iokitLifecycle=1")
+            sem.wait()
+            let full = text + "\n" + iokitReport
+            DispatchQueue.main.async {
+                self.output = full
+                self.busy = false
+            }
+        }
+    }
+
     // Gentle normal Metal activity (create/destroy queue + buffers, tiny blit, wait)
     // concurrent with the read-only fast sampler. Not a race loop: low iteration count.
     func metalSample() {
@@ -742,6 +768,14 @@ struct SptmLabView: View {
                             model.iokitSample()
                         } label: {
                             Label("IOKit churn 9s", systemImage: "gearshape.2")
+                                .font(.headline)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(model.busy || !model.canSample)
+                        Button {
+                            model.iokitLifecycleSample()
+                        } label: {
+                            Label("IOKit lifecycle 9s", systemImage: "arrow.triangle.2.circlepath")
                                 .font(.headline)
                         }
                         .buttonStyle(.bordered)

@@ -207,6 +207,96 @@ static NSString *sp_run_locked(double seconds) {
     return r;
 }
 
+static NSString *sp_run_lifecycle_locked(double seconds) {
+    NSMutableString *r = [NSMutableString string];
+    [r appendString:@"=== IOKit GPU userclient lifecycle churn (open -> queue/resource -> close) ===\n"];
+    if (!sp_load_iokit()) {
+        [r appendString:@"dlopen IOKit failed\n"];
+        return r;
+    }
+    uint8_t *qin = calloc(1, 0x410);
+    uint8_t *qout = calloc(1, 0x100);
+    uint8_t *rin = calloc(1, 0x100);
+    uint8_t *rout = calloc(1, 0x1000);
+    if (!qin || !qout || !rin || !rout) {
+        [r appendString:@"calloc failed\n"];
+        if (qin) free(qin); if (qout) free(qout); if (rin) free(rin); if (rout) free(rout);
+        return r;
+    }
+    unsigned long cycles = 0, open_ok = 0, open_fail = 0;
+    unsigned long q_ok = 0, q_fail = 0, r_ok = 0, r_fail = 0;
+    uint32_t last_open_err = 0, last_q_err = 0, last_r_err = 0;
+    char last_svc[64] = {0};
+    CFTimeInterval t0 = CFAbsoluteTimeGetCurrent();
+    CFTimeInterval elapsed = 0;
+    while ((elapsed = CFAbsoluteTimeGetCurrent() - t0) < seconds) {
+        if (cycles >= 200000UL) break;
+        cycles++;
+        uint32_t okr = 0;
+        char nm[64] = {0};
+        sp_io_connect_t conn = sp_open_gpu(&okr, nm, sizeof(nm));
+        if (conn == MACH_PORT_NULL) {
+            open_fail++; last_open_err = okr;
+            continue;
+        }
+        open_ok++;
+        if (!last_svc[0]) strlcpy(last_svc, nm, sizeof(last_svc));
+
+        memset(qin, 0, 0x410);
+        memset(qout, 0, 0x100);
+        size_t qout_sz = 16;
+        kern_return_t qkr = sp_IOConnectCallMethod(conn, 6, NULL, 0, qin, 0x410,
+                                                   NULL, NULL, qout, &qout_sz);
+        if (qkr == KERN_SUCCESS) {
+            uint64_t qid = 0;
+            memcpy(&qid, qout, sizeof(qid));
+            uint64_t sc[1] = {qid};
+            kern_return_t dkr = sp_IOConnectCallMethod(conn, 7, sc, 1, NULL, 0,
+                                                       NULL, NULL, NULL, NULL);
+            if (dkr == KERN_SUCCESS) q_ok++; else { q_fail++; last_q_err = (uint32_t)dkr; }
+        } else {
+            q_fail++; last_q_err = (uint32_t)qkr;
+        }
+
+        memset(rin, 0, 0x100);
+        *(uint32_t *)(rin + 0) = 0;
+        *(uint32_t *)(rin + 20) = 0;
+        *(uint64_t *)(rin + 24) = 0;
+        *(uint64_t *)(rin + 72) = 0x4000;
+        memset(rout, 0, 0x1000);
+        size_t rout_sz = 0x1000;
+        kern_return_t rkr = sp_IOConnectCallMethod(conn, 8, NULL, 0, rin, 0x100,
+                                                   NULL, NULL, rout, &rout_sz);
+        if (rkr == KERN_SUCCESS) {
+            uint32_t rid = 0;
+            memcpy(&rid, rout + 36, sizeof(rid));
+            uint64_t sc[1] = {rid};
+            kern_return_t dkr = sp_IOConnectCallMethod(conn, 9, sc, 1, NULL, 0,
+                                                       NULL, NULL, NULL, NULL);
+            if (dkr == KERN_SUCCESS) r_ok++; else { r_fail++; last_r_err = (uint32_t)dkr; }
+        } else {
+            r_fail++; last_r_err = (uint32_t)rkr;
+        }
+
+        sp_IOServiceClose(conn);
+    }
+    [r appendFormat:@"cycles=%lu elapsed=%.3fs service=%s open_ok=%lu open_fail=%lu (last open kr=0x%08x)\n",
+     cycles, elapsed, last_svc[0] ? last_svc : "none", open_ok, open_fail, last_open_err];
+    [r appendFormat:@"queue_ok=%lu queue_fail=%lu (last kr=0x%08x); resource_ok=%lu resource_fail=%lu (last kr=0x%08x)\n",
+     q_ok, q_fail, last_q_err, r_ok, r_fail, last_r_err];
+    [r appendString:@"=== end IOKit lifecycle churn ===\n"];
+    free(qin); free(qout); free(rin); free(rout);
+    return r;
+}
+
+NSString * _Nullable uat_gpu_lifecycle_probe_run(double seconds) {
+    if (seconds <= 0) seconds = 4.0;
+    if (seconds > 12.0) seconds = 12.0;
+    @autoreleasepool {
+        return sp_run_lifecycle_locked(seconds);
+    }
+}
+
 NSString * _Nullable uat_gpu_probe_run(double seconds) {
     if (seconds <= 0) seconds = 4.0;
     if (seconds > 12.0) seconds = 12.0;

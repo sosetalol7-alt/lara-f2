@@ -13,4 +13,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// Returns a human-readable report. Must be called from a background thread.
 FOUNDATION_EXPORT NSString * _Nullable uat_gpu_probe_run(double seconds);
 
+/// Runs bounded AGXAccelerator userclient open -> queue/resource create/delete -> close
+/// lifecycle churn to try to exercise IOUAT context teardown / EP10-EP11 paths.
+FOUNDATION_EXPORT NSString * _Nullable uat_gpu_lifecycle_probe_run(double seconds);
+
 NS_ASSUME_NONNULL_END
