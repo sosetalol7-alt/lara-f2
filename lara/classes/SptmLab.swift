@@ -11,6 +11,7 @@ import Foundation
 import Combine
 import Darwin
 import Metal
+import UIKit
 
 // Verified from the 24A446 sptm payload (see research/FINDINGS.md).
 private let SP_H_TTBAT_LOCK: UInt64  = 0x60                 // byte lock
@@ -78,6 +79,7 @@ final class SptmLabModel: ObservableObject {
 
     private var hAddr: UInt64 = 0
     private var stateAddr: UInt64 = 0
+    private var probeBgTask: UIBackgroundTaskIdentifier = .invalid
 
     private func kr(_ a: UInt64) -> UInt64 { ds_kread64(a) }
 
@@ -135,20 +137,32 @@ final class SptmLabModel: ObservableObject {
     // state+0x638=1, then unlock wakes it (msg3 clears it).
     func lockProbe() {
         if busy || !canSample || hAddr == 0 || stateAddr == 0 { return }
-        // Force lara's own silent-audio Keep Alive on for the probe so the process is
-        // not suspended when the screen locks. toggleka() logs "(ka) enabled keepalive".
-        if !kaenabled { toggleka() }
-        guard kaenabled else {
-            output = "lock probe aborted: could not enable Keep Alive audio session (kaenabled=false).\nCheck lara Settings → Keep Alive and try again."
+        // Use a UIKit background-task assertion (about 30 s) instead of audio Keep Alive:
+        // stop the silent audio session so it cannot keep media/system power state awake.
+        if kaenabled { toggleka() }
+        let bg = UIApplication.shared.beginBackgroundTask(withName: "SptmLockProbe") { [weak self] in
+            guard let self = self else { return }
+            if self.probeBgTask != .invalid {
+                UIApplication.shared.endBackgroundTask(self.probeBgTask)
+                self.probeBgTask = .invalid
+            }
+        }
+        probeBgTask = bg
+        guard bg != .invalid else {
+            output = "lock probe aborted: could not start a UIKit background task (bgTask invalid)."
             return
         }
         busy = true
-        output = "lock-screen idle probe started (20 s, keepalive on) — lock the phone now, wait ~8 s, then unlock."
+        output = "lock-screen idle probe started (15 s, background task, audio keepalive off) — lock the phone now, wait ~8 s, then unlock."
         let h = hAddr
         let st = stateAddr
         DispatchQueue.global(qos: .userInitiated).async {
-            let text = self.collectFast(h: h, st: st, duration: 20.0, headerNote: " keepalive=1")
+            let text = self.collectFast(h: h, st: st, duration: 15.0, headerNote: " bgTask=1 keepalive=0")
             DispatchQueue.main.async {
+                if self.probeBgTask != .invalid {
+                    UIApplication.shared.endBackgroundTask(self.probeBgTask)
+                    self.probeBgTask = .invalid
+                }
                 self.output = text
                 self.busy = false
             }
