@@ -8,6 +8,7 @@
 //
 import SwiftUI
 import Foundation
+import Combine
 
 // Verified from the 24A446 sptm payload (see research/FINDINGS.md).
 private let SP_H_TTBAT_LOCK: UInt64  = 0x60                 // byte lock
