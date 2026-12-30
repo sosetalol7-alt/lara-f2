@@ -193,6 +193,33 @@ final class SptmLabModel: ObservableObject {
         }
     }
 
+    func ptovDump() {
+        if busy { return }
+        busy = true
+        output = "reading PTOV physical ranges..."
+        DispatchQueue.global(qos: .userInitiated).async {
+            var s = "=== PTOV physical ranges (Terminus KRW) ===\n"
+            let n = Int(ds_ptov_count())
+            s += "count=\(n)\n"
+            var totalPages: UInt64 = 0
+            for i in 0..<max(0, n) {
+                var pa: UInt64 = 0
+                var va: UInt64 = 0
+                var pages: UInt32 = 0
+                if ds_ptov_entry(Int32(i), &pa, &va, &pages) == 0 {
+                    totalPages += UInt64(pages)
+                    s += String(format: "  [%02d] pa=%@ va=%@ pages=%u size=%@\n", i, spHex(pa), spHex(va), pages, spHex(UInt64(pages) << 14))
+                }
+            }
+            s += String(format: "totalPages=%llu totalSize=%@\n", totalPages, spHex(totalPages << 14))
+            s += "=== end PTOV dump ===\n"
+            DispatchQueue.main.async {
+                self.output = s
+                self.busy = false
+            }
+        }
+    }
+
     func ioKitInventory() {
         if busy { return }
         busy = true
@@ -997,6 +1024,17 @@ struct SptmLabView: View {
                             model.ioKitInventory()
                         } label: {
                             Label("IOKit inventory", systemImage: "list.bullet")
+                                .font(.headline)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(model.busy)
+                        Spacer()
+                    }
+                    HStack(spacing: 8) {
+                        Button {
+                            model.ptovDump()
+                        } label: {
+                            Label("PTOV dump", systemImage: "map")
                                 .font(.headline)
                         }
                         .buttonStyle(.bordered)
