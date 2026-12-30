@@ -193,6 +193,102 @@ final class SptmLabModel: ObservableObject {
         }
     }
 
+    // Experimental stale-GPU-translation canary:
+    // mmap-backed MTLBuffer (bytesNoCopy), long-running compute write, munmap the
+    // backing while the command buffer is in flight, allocate fresh pages with a
+    // canary, then check whether the GPU wrote into the new pages.
+    func gpuStaleTest() {
+        if busy { return }
+        busy = true
+        output = "GPU stale-translation canary test (experimental, 4 attempts)..."
+        DispatchQueue.global(qos: .userInitiated).async {
+            let text = self.collectGpuStaleTest(attempts: 4)
+            DispatchQueue.main.async {
+                self.output = text
+                self.busy = false
+            }
+        }
+    }
+
+    private func collectGpuStaleTest(attempts: Int) -> String {
+        var s = ""
+        func line(_ t: String) { s += t + "\n" }
+        line("=== GPU stale-translation canary test (experimental) ===")
+        guard let dev = MTLCreateSystemDefaultDevice() else {
+            line("MTLCreateSystemDefaultDevice failed"); return s
+        }
+        line("device=\(dev.name)")
+        let shader = """
+        #include <metal_stdlib>
+        using namespace metal;
+        kernel void write_pattern(device uint32_t *out [[buffer(0)]],
+                                  constant uint32_t &seed [[buffer(1)]],
+                                  uint gid [[thread_position_in_grid]]) {
+            uint32_t v = seed + gid;
+            for (uint i = 0; i < 20000; i++) {
+                out[gid] = v + i;
+            }
+        }
+        """
+        let lib: MTLLibrary
+        do { lib = try dev.makeLibrary(source: shader, options: nil) }
+        catch { line("makeLibrary failed: \(error)"); return s }
+        guard let fn = lib.makeFunction(name: "write_pattern") else { line("function missing"); return s }
+        let pipe: MTLComputePipelineState
+        do { pipe = try dev.makeComputePipelineState(function: fn) }
+        catch { line("pipeline failed: \(error)"); return s }
+        guard let q = dev.makeCommandQueue() else { line("makeCommandQueue failed"); return s }
+
+        let size = 64 * 1024
+        let psize = 1024 * 1024
+        let canary: UInt32 = 0x5A5A5A5A
+        var staleHits = 0
+        for attempt in 1...attempts {
+            let sraw = mmap(nil, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0)
+            guard sraw != MAP_FAILED, let sbase = sraw else {
+                line("attempt \(attempt): mmap S failed"); continue
+            }
+            memset(sbase, 0x11, size)
+            guard let buf = dev.makeBuffer(bytesNoCopy: sbase, length: size, options: .storageModeShared, deallocator: nil) else {
+                line("attempt \(attempt): makeBuffer(bytesNoCopy) failed"); munmap(sbase, size); continue
+            }
+            guard let cb = q.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() else {
+                line("attempt \(attempt): command buffer failed"); munmap(sbase, size); continue
+            }
+            enc.setComputePipelineState(pipe)
+            enc.setBuffer(buf, offset: 0, index: 0)
+            var seed: UInt32 = 0x11111111
+            enc.setBytes(&seed, length: MemoryLayout<UInt32>.size, index: 1)
+            let threads = size / 4
+            enc.dispatchThreads(MTLSize(width: threads, height: 1, depth: 1),
+                                threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            enc.endEncoding()
+            cb.commit()
+            usleep(500) // let the GPU get going
+            let unmapRC = munmap(sbase, size)
+            let praw = mmap(nil, psize, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0)
+            if praw == MAP_FAILED || praw == nil {
+                line("attempt \(attempt): mmap P failed"); cb.waitUntilCompleted(); continue
+            }
+            let pbase = praw!
+            memset(pbase, 0x5A, psize)
+            cb.waitUntilCompleted()
+            var changed = 0
+            let words = pbase.bindMemory(to: UInt32.self, capacity: psize / 4)
+            for i in 0..<(psize / 4) {
+                if words[i] != canary { changed += 1 }
+            }
+            let status = cb.status == .completed ? "completed" : "status=\(cb.status.rawValue)"
+            if changed > 0 { staleHits += 1 }
+            line("attempt \(attempt): unmapRC=\(unmapRC) \(status) changed_words_in_P=\(changed)")
+            munmap(pbase, psize)
+            usleep(10000)
+        }
+        line("staleHits=\(staleHits)/\(attempts)")
+        line("=== end GPU stale test ===")
+        return s
+    }
+
     // IOKit GPU userclient queue/resource churn (selectors 6/7/8/9 verified from the
     // 24A446 IOGPUFamily table) concurrent with the read-only fast sampler.
     func iokitSample() {
@@ -780,6 +876,17 @@ struct SptmLabView: View {
                         }
                         .buttonStyle(.bordered)
                         .disabled(model.busy || !model.canSample)
+                        Spacer()
+                    }
+                    HStack(spacing: 8) {
+                        Button {
+                            model.gpuStaleTest()
+                        } label: {
+                            Label("GPU stale test", systemImage: "memorychip")
+                                .font(.headline)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(model.busy)
                         Spacer()
                     }
                 }
