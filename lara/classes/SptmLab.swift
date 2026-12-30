@@ -10,6 +10,7 @@ import SwiftUI
 import Foundation
 import Combine
 import Darwin
+import Metal
 
 // Verified from the 24A446 sptm payload (see research/FINDINGS.md).
 private let SP_H_TTBAT_LOCK: UInt64  = 0x60                 // byte lock
@@ -127,6 +128,68 @@ final class SptmLabModel: ObservableObject {
                 self.busy = false
             }
         }
+    }
+
+    // Gentle normal Metal activity (create/destroy queue + buffers, tiny blit, wait)
+    // concurrent with the read-only fast sampler. Not a race loop: low iteration count.
+    func metalSample() {
+        if busy || !canSample || hAddr == 0 || stateAddr == 0 { return }
+        busy = true
+        output = "metal + fast sampler (read-only KRW)..."
+        let h = hAddr
+        let st = stateAddr
+        DispatchQueue.global(qos: .userInitiated).async {
+            var metalReport = ""
+            let sem = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .userInitiated).async {
+                usleep(700_000) // let the sampler establish its first snapshot
+                metalReport = self.runGentleMetal(seconds: 5.0)
+                sem.signal()
+            }
+            let text = self.collectFast(h: h, st: st, duration: 8.0)
+            sem.wait()
+            let full = text + "\n" + metalReport
+            DispatchQueue.main.async {
+                self.output = full
+                self.busy = false
+            }
+        }
+    }
+
+    private func runGentleMetal(seconds: Double) -> String {
+        var report = "=== Metal gentle activity (normal MTLDevice/CommandQueue/buffers, no race loop) ===\n"
+        guard let dev = MTLCreateSystemDefaultDevice() else {
+            report += "MTLCreateSystemDefaultDevice() failed\n"
+            return report
+        }
+        report += "device=\(dev.name)\n"
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        var iters = 0
+        var completed = 0
+        while true {
+            let elapsed = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000_000.0
+            if elapsed >= seconds || iters >= 8 { break }
+            autoreleasepool {
+                if let q = dev.makeCommandQueue(),
+                   let src = dev.makeBuffer(length: 16384, options: .storageModeShared),
+                   let dst = dev.makeBuffer(length: 16384, options: .storageModeShared) {
+                    memset(src.contents(), 0x41, 16384)
+                    if let cb = q.makeCommandBuffer(),
+                       let blit = cb.makeBlitCommandEncoder() {
+                        blit.copy(from: src, sourceOffset: 0, to: dst, destinationOffset: 0, size: 16384)
+                        blit.endEncoding()
+                        cb.commit()
+                        cb.waitUntilCompleted()
+                        if cb.status == .completed { completed += 1 }
+                    }
+                }
+            }
+            iters += 1
+            usleep(500_000)
+        }
+        report += String(format: "iterations=%d completed=%d\n", iters, completed)
+        report += "=== end Metal activity ===\n"
+        return report
     }
 
     private func fastSnapshot(h: UInt64, st: UInt64) -> SpFastSample {
@@ -545,6 +608,14 @@ struct SptmLabView: View {
                             model.fastSample()
                         } label: {
                             Label("Fast 5s (ctx64)", systemImage: "bolt")
+                                .font(.headline)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(model.busy || !model.canSample)
+                        Button {
+                            model.metalSample()
+                        } label: {
+                            Label("Metal + 8s", systemImage: "cpu")
                                 .font(.headline)
                         }
                         .buttonStyle(.bordered)
