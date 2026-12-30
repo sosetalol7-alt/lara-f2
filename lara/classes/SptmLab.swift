@@ -38,11 +38,13 @@ private let SP_SPTM_H_OFF: UInt64              = 0x921b8   // relative to REF_BA
 
 private func spHex(_ v: UInt64) -> String { String(format: "0x%016llx", v) }
 private func spPlausible(_ p: UInt64) -> Bool {
-    // kernel/SPTM pointers on this build are 0xfffffff0... or 0xfffffe...
-    return p >= 0xffff000000000000
+    // Observed 24A446 kernel/SPTM heap and image pointers all live in this slice
+    // of the kernel VA range. Keep this strict; reading an unmapped address with
+    // lara's kread64 faults the kernel physical aperture and panics.
+    return p >= 0xfffffff000000000 && p < 0xffffffff00000000
 }
 private func spPageAligned(_ p: UInt64) -> Bool {
-    return p >= 0xffff000000000000 && p < 0xfffffffffffff000 && (p & 0xfff) == 0
+    return spPlausible(p) && (p & 0xfff) == 0
 }
 
 private struct SpSample: Equatable {
@@ -382,72 +384,57 @@ final class SptmLabModel: ObservableObject {
         //   sptm_load = *(hdr + 0x10)
         // (kernelcache 0xfffffff00a7d0f28..0xfffffff00a7d1090)
         line("")
-        line("--- SPTM base resolution ---")
-        var candidates: [(String, UInt64)] = []
+        line("--- SPTM base resolution (Debug Header only; no speculative reads) ---")
+        // SAFETY: never probe guessed/static SPTM addresses. On 24A446, reading the
+        // unslid fallback 0xfffffff0270921b8 via kread64 faulted the kernel physical
+        // aperture and panicked (panic-full 2026-12-30 12:41:51 +0100). Only follow
+        // pointers that come from the live Debug Header chain and are range-checked.
 
         let dbgGlobal = SP_KERNEL_DEBUG_HDR_GLOBAL + slide
         let dbgRoot = kr(dbgGlobal)
         line("dbg.global(\(spHex(dbgGlobal))) = \(spHex(dbgRoot))")
-        if spPlausible(dbgRoot) {
-            let dbgHdr = kr(dbgRoot + 0x60)
-            line("dbg.hdr(*(root+0x60)) = \(spHex(dbgHdr))")
-            if spPlausible(dbgHdr) {
-                let sptmLoad = kr(dbgHdr + 0x10)
-                line("dbg.sptm(*(hdr+0x10)) = \(spHex(sptmLoad))")
-                if spPageAligned(sptmLoad) {
-                    // sptm_load is the Mach-O __TEXT load address (0xfffffff027004000 + sptm_slide).
-                    // The disassembly/reference base 0xfffffff027000000 is 0x4000 below that.
-                    if sptmLoad >= SP_SPTM_MACHO_BASE - SP_SPTM_REF_BASE {
-                        let machoRef = sptmLoad &- (SP_SPTM_MACHO_BASE - SP_SPTM_REF_BASE)
-                        if spPageAligned(machoRef) {
-                            candidates.append(("debug-header-macho", machoRef))
-                        }
-                    }
-                    // Also try sptm_load as-is in case the boot header stores the region base.
-                    candidates.append(("debug-header-region", sptmLoad))
-                }
-            }
-        }
-        let slideBase = SP_SPTM_REF_BASE + slide
-        if spPageAligned(slideBase) {
-            candidates.append(("static+kernel_slide", slideBase))
-        }
-        if spPageAligned(SP_SPTM_REF_BASE) {
-            candidates.append(("static-unslid", SP_SPTM_REF_BASE))
-        }
-
-        var chosenName = ""
-        var chosenBase: UInt64 = 0
-        var h: UInt64 = 0
-        var chosenShared: UInt64 = 0
-        var chosenStateOK = false
-
-        for (name, base) in candidates {
-            let hCandidate = kr(base + SP_SPTM_H_OFF)
-            var note = "H=\(spHex(hCandidate))"
-            if spPlausible(hCandidate) {
-                let sh = kr(hCandidate + SP_H_SHARED_PTR)
-                let m0 = spPlausible(sh) ? kr(sh) : 0
-                let m1 = spPlausible(sh) ? kr(sh + 8) : 0
-                let ok = (m0 == SP_STATE_MAGIC && m1 == SP_STATE_MAGIC)
-                note += " state=\(spHex(sh)) magic=\(spHex(m0))/\(spHex(m1)) \(ok ? "VALID" : "invalid")"
-                if ok && chosenBase == 0 {
-                    chosenName = name
-                    chosenBase = base
-                    h = hCandidate
-                    chosenShared = sh
-                    chosenStateOK = true
-                }
-            }
-            line("  candidate[\(name)] base=\(spHex(base)) \(note)")
-        }
-
-        guard chosenStateOK else {
-            line("no SPTM base candidate produced a valid state_object magic; baseline aborted.")
-            line("(no further reads performed)")
+        guard spPlausible(dbgRoot) else {
+            line("dbg.root out of expected kernel range; baseline aborted before further reads.")
             return s
         }
-        line("using \(chosenName): ref_base=\(spHex(chosenBase)) slide_rel_ref=\(spHex(chosenBase &- SP_SPTM_REF_BASE))")
+        let dbgHdr = kr(dbgRoot + 0x60)
+        line("dbg.hdr(*(root+0x60)) = \(spHex(dbgHdr))")
+        guard spPlausible(dbgHdr) else {
+            line("dbg.hdr out of expected kernel range; baseline aborted before further reads.")
+            return s
+        }
+        let sptmLoad = kr(dbgHdr + 0x10)
+        line("dbg.sptm(*(hdr+0x10)) = \(spHex(sptmLoad))")
+        let machoDelta = SP_SPTM_MACHO_BASE - SP_SPTM_REF_BASE // 0x4000
+        guard spPageAligned(sptmLoad), sptmLoad >= machoDelta else {
+            line("sptm_load not a plausible page-aligned SPTM address; baseline aborted before further reads.")
+            return s
+        }
+        // sptm_load is the Mach-O __TEXT load address (0xfffffff027004000 + slide).
+        // The disassembly/reference base 0xfffffff027000000 is 0x4000 below that.
+        let chosenBase = sptmLoad &- machoDelta
+        guard spPageAligned(chosenBase) else {
+            line("derived SPTM reference base is not page aligned; baseline aborted.")
+            return s
+        }
+        let h = kr(chosenBase + SP_SPTM_H_OFF)
+        guard spPageAligned(h) else {
+            line("H pointer \(spHex(h)) is not a plausible page-aligned SPTM pointer; baseline aborted before further reads.")
+            return s
+        }
+        let chosenShared = kr(h + SP_H_SHARED_PTR)
+        guard spPlausible(chosenShared) else {
+            line("shared state pointer \(spHex(chosenShared)) is out of range; baseline aborted before further reads.")
+            return s
+        }
+        let m0 = kr(chosenShared)
+        let m1 = kr(chosenShared + 8)
+        guard m0 == SP_STATE_MAGIC && m1 == SP_STATE_MAGIC else {
+            line("state magic invalid (\(spHex(m0))/\(spHex(m1))); baseline aborted before further reads.")
+            return s
+        }
+        line("using debug-header-macho: ref_base=\(spHex(chosenBase)) slide_rel_ref=\(spHex(chosenBase &- SP_SPTM_REF_BASE))")
+        line("validated H=\(spHex(h)) state=\(spHex(chosenShared)) magic=\(spHex(m0))/\(spHex(m1))")
 
         line("")
         line("[H] *(\(spHex(chosenBase + SP_SPTM_H_OFF))) = \(spHex(h))")
@@ -475,7 +462,7 @@ final class SptmLabModel: ObservableObject {
         line("verify flag(H+0x1a0) = \(spHex(verifyFlag))  shift(H+0x1a1) = \(spHex(verifyShift))")
 
         // --- slots ---
-        if spPlausible(slotsPtr) {
+        if spPageAligned(slotsPtr) {
             line("")
             line("--- slots (16 B each), first 16 ---")
             for i in 0..<16 {
