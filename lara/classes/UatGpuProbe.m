@@ -314,7 +314,8 @@ NSString * _Nullable uat_io_service_inventory(void) {
             return r;
         }
         const char *classes[] = {
-            "AppleSmartIO2", "AppleT8110DART", "IODARTMapperNub", "IODARTMapper", "IODART",
+            "AppleSmartIO2", "AppleSmartIO", "ASIOKit",
+            "AppleT8110DART", "IODARTMapperNub", "IODARTMapper", "IODART",
             "AppleDCP", "AppleMobileDispH16P-DCP", "IOMobileFramebuffer", "AppleCLCD",
             "IOGPU", "AGXAccelerator", NULL
         };
@@ -353,7 +354,11 @@ NSString * _Nullable uat_io_service_inventory(void) {
                             }
                         }
                     }
-                    if (strcmp(classes[ci], "AppleSmartIO2") == 0) {
+                    BOOL tryOpen = (strcmp(classes[ci], "AppleSmartIO2") == 0 ||
+                                    strcmp(classes[ci], "AppleSmartIO") == 0 ||
+                                    strcmp(classes[ci], "IODARTMapperNub") == 0 ||
+                                    strcmp(classes[ci], "IODARTMapper") == 0);
+                    if (tryOpen && count <= 2) {
                         uint32_t types[] = {0, 1};
                         for (int ti = 0; ti < 2; ti++) {
                             sp_io_connect_t conn = MACH_PORT_NULL;
