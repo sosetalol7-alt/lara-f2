@@ -65,6 +65,7 @@ private struct SpFastSample: Equatable {
     let ctxQ: UInt64
     let idle: UInt64
     let st640: UInt64
+    let st10: UInt64
     let misc: UInt64
     let e0: UInt64
     let e1: UInt64
@@ -169,6 +170,29 @@ final class SptmLabModel: ObservableObject {
         }
     }
 
+    // Switch-app probe: with Keep Alive audio forcing lara to keep sampling in the
+    // background, switch to another GPU-using app (e.g. Camera) and return. Looks for
+    // RTK set-ctx/idle transitions (ctxQ / idle / st10) caused by GPU context switches.
+    func appSwitchProbe() {
+        if busy || !canSample || hAddr == 0 || stateAddr == 0 { return }
+        if !kaenabled { toggleka() }
+        guard kaenabled else {
+            output = "app-switch probe aborted: could not enable Keep Alive audio session (kaenabled=false)."
+            return
+        }
+        busy = true
+        output = "app-switch probe started (20 s, keepalive=1) — wait ~1 s, switch to Camera (or another GPU app) for ~4 s, then return to lara and wait for it to finish."
+        let h = hAddr
+        let st = stateAddr
+        DispatchQueue.global(qos: .userInitiated).async {
+            let text = self.collectFast(h: h, st: st, duration: 20.0, headerNote: " keepalive=1 appSwitch=1")
+            DispatchQueue.main.async {
+                self.output = text
+                self.busy = false
+            }
+        }
+    }
+
     // Gentle normal Metal activity (create/destroy queue + buffers, tiny blit, wait)
     // concurrent with the read-only fast sampler. Not a race loop: low iteration count.
     func metalSample() {
@@ -237,6 +261,7 @@ final class SptmLabModel: ObservableObject {
         let ctxQ = kr(st + SP_ST_CTX_ID)
         let idle = kr(st + SP_ST_IDLE_FLAG) & 0xff
         let st640 = kr(st + SP_ST_Q640)
+        let st10 = kr(st + 0x10)
         let misc = kr(st + SP_ST_MISC_FLAG) & 0xff
         let a = st + SP_ST_TABLE + UInt64(SP_ST_TABLE_COUNT - 1) * 24
         let e0 = kr(a)
@@ -244,12 +269,12 @@ final class SptmLabModel: ObservableObject {
         let e2 = kr(a + 16)
         let e0b = kr(a)
         return SpFastSample(lockByte: lockByte, h80: h80, ctxQ: ctxQ, idle: idle,
-                            st640: st640, misc: misc, e0: e0, e1: e1, e2: e2, e0b: e0b)
+                            st640: st640, st10: st10, misc: misc, e0: e0, e1: e1, e2: e2, e0b: e0b)
     }
 
     private func fastLine(_ t: Double, _ n: Int, _ s: SpFastSample) -> String {
-        return String(format: "t=+%7.4fs n=%d lock=%02llx h80=%016llx ctxQ=%016llx idle=%02llx st640=%016llx misc=%02llx e64[0]=%016llx e64[1]=%016llx e64[2]=%016llx e64[0]b=%016llx",
-                      t, n, s.lockByte, s.h80, s.ctxQ, s.idle, s.st640, s.misc, s.e0, s.e1, s.e2, s.e0b)
+        return String(format: "t=+%7.4fs n=%d lock=%02llx h80=%016llx ctxQ=%016llx idle=%02llx st640=%016llx st10=%016llx misc=%02llx e64[0]=%016llx e64[1]=%016llx e64[2]=%016llx e64[0]b=%016llx",
+                      t, n, s.lockByte, s.h80, s.ctxQ, s.idle, s.st640, s.st10, s.misc, s.e0, s.e1, s.e2, s.e0b)
     }
 
     private func fullTableScan(st: UInt64) -> (sig: String, statusSig: String) {
@@ -293,6 +318,7 @@ final class SptmLabModel: ObservableObject {
         var ctxSeen: Set<UInt64> = [start.ctxQ]
         var idleSeen: Set<UInt64> = [start.idle]
         var miscSeen: Set<UInt64> = [start.misc]
+        var st10Seen: Set<UInt64> = [start.st10]
         var e64StatusSeen: Set<UInt64> = []
         var e64PayloadSeen: Set<String> = []
         var fullSigs: Set<String> = []
@@ -328,6 +354,7 @@ final class SptmLabModel: ObservableObject {
             ctxSeen.insert(cur.ctxQ)
             idleSeen.insert(cur.idle)
             miscSeen.insert(cur.misc)
+            st10Seen.insert(cur.st10)
             noteStatus(cur)
             notePayload(cur)
 
@@ -368,6 +395,7 @@ final class SptmLabModel: ObservableObject {
         line("idleSeen  = " + idleSeen.sorted().map { String(format: "%02llx", $0) }.joined(separator: ","))
         line("ctxSeen   = " + ctxSeen.sorted().map { spHex($0) }.joined(separator: ","))
         line("miscSeen  = " + miscSeen.sorted().map { String(format: "%02llx", $0) }.joined(separator: ","))
+        line("st10Seen  = " + st10Seen.sorted().map { spHex($0) }.joined(separator: ","))
         line("h80Seen   = " + h80Seen.sorted().map { spHex($0) }.joined(separator: ","))
         line("e64StatusSeen = " + e64StatusSeen.sorted().map { String(format: "%08llx", $0) }.joined(separator: ","))
         line("e64PayloadSeen = " + Array(e64PayloadSeen).sorted().joined(separator: " | "))
@@ -666,6 +694,14 @@ struct SptmLabView: View {
                             model.lockProbe()
                         } label: {
                             Label("Lock probe 15s", systemImage: "lock")
+                                .font(.headline)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(model.busy || !model.canSample)
+                        Button {
+                            model.appSwitchProbe()
+                        } label: {
+                            Label("App-switch 20s", systemImage: "apps.iphone")
                                 .font(.headline)
                         }
                         .buttonStyle(.bordered)
