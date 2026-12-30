@@ -130,6 +130,24 @@ final class SptmLabModel: ObservableObject {
         }
     }
 
+    // Long read-only probe for the lock-screen test: with lara Keep Alive enabled,
+    // lock the screen right after starting; GPU should idle and RTK msg2 should set
+    // state+0x638=1, then unlock wakes it (msg3 clears it).
+    func lockProbe() {
+        if busy || !canSample || hAddr == 0 || stateAddr == 0 { return }
+        busy = true
+        output = "lock-screen idle probe started (20 s) — lock the phone now, wait ~8 s, then unlock."
+        let h = hAddr
+        let st = stateAddr
+        DispatchQueue.global(qos: .userInitiated).async {
+            let text = self.collectFast(h: h, st: st, duration: 20.0)
+            DispatchQueue.main.async {
+                self.output = text
+                self.busy = false
+            }
+        }
+    }
+
     // Gentle normal Metal activity (create/destroy queue + buffers, tiny blit, wait)
     // concurrent with the read-only fast sampler. Not a race loop: low iteration count.
     func metalSample() {
@@ -616,6 +634,17 @@ struct SptmLabView: View {
                             model.metalSample()
                         } label: {
                             Label("Metal + 8s", systemImage: "cpu")
+                                .font(.headline)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(model.busy || !model.canSample)
+                        Spacer()
+                    }
+                    HStack(spacing: 8) {
+                        Button {
+                            model.lockProbe()
+                        } label: {
+                            Label("Lock probe 20s", systemImage: "lock")
                                 .font(.headline)
                         }
                         .buttonStyle(.bordered)
