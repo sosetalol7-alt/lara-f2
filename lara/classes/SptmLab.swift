@@ -193,6 +193,32 @@ final class SptmLabModel: ObservableObject {
         }
     }
 
+    // IOKit GPU userclient queue/resource churn (selectors 6/7/8/9 verified from the
+    // 24A446 IOGPUFamily table) concurrent with the read-only fast sampler.
+    func iokitSample() {
+        if busy || !canSample || hAddr == 0 || stateAddr == 0 { return }
+        busy = true
+        output = "IOKit GPU queue/resource churn + fast sampler..."
+        let h = hAddr
+        let st = stateAddr
+        DispatchQueue.global(qos: .userInitiated).async {
+            var iokitReport = ""
+            let sem = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .userInitiated).async {
+                usleep(700_000) // let sampler establish baseline first
+                iokitReport = uat_gpu_probe_run(6.0) ?? "uat_gpu_probe_run returned nil"
+                sem.signal()
+            }
+            let text = self.collectFast(h: h, st: st, duration: 9.0, headerNote: " iokit=1")
+            sem.wait()
+            let full = text + "\n" + iokitReport
+            DispatchQueue.main.async {
+                self.output = full
+                self.busy = false
+            }
+        }
+    }
+
     // Gentle normal Metal activity (create/destroy queue + buffers, tiny blit, wait)
     // concurrent with the read-only fast sampler. Not a race loop: low iteration count.
     func metalSample() {
@@ -710,6 +736,17 @@ struct SptmLabView: View {
                         Text(model.busy ? "working…" : "read-only")
                             .font(.caption)
                             .foregroundColor(.secondary)
+                    }
+                    HStack(spacing: 8) {
+                        Button {
+                            model.iokitSample()
+                        } label: {
+                            Label("IOKit churn 9s", systemImage: "gearshape.2")
+                                .font(.headline)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(model.busy || !model.canSample)
+                        Spacer()
                     }
                 }
                 .padding(.horizontal)

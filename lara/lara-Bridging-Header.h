@@ -24,6 +24,7 @@
 #import "screentime.h"
 #import "classes/cyanide_home/CHome.h"
 #import "classes/TweakLoader.h"
+#import "classes/UatGpuProbe.h"
 void cy_clear_external_proc(void);
 void cy_clear_external_proc_preserving_theme(bool preserveTheme);
 void cy_clear_external_proc_if_matches(RemoteCall * _Nullable proc, bool preserveTheme);
