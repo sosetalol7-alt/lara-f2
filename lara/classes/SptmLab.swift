@@ -200,14 +200,107 @@ final class SptmLabModel: ObservableObject {
     func gpuStaleTest() {
         if busy { return }
         busy = true
-        output = "GPU stale-translation canary test (experimental, 4 attempts)..."
+        output = "GPU stale-translation batch test (experimental, 8 attempts + control)..."
         DispatchQueue.global(qos: .userInitiated).async {
-            let text = self.collectGpuStaleTest(attempts: 4)
+            let text = self.collectGpuStaleBatch(attempts: 8)
             DispatchQueue.main.async {
                 self.output = text
                 self.busy = false
             }
         }
+    }
+
+    private func collectGpuStaleBatch(attempts: Int) -> String {
+        var s = ""
+        func line(_ t: String) { s += t + "\n" }
+        line("=== GPU stale-translation BATCH (experimental) ===")
+        let size = 64 * 1024
+        let psize = 8 * 1024 * 1024
+        let sPattern: UInt32 = 0x11111111
+        let canary: UInt32 = 0x5A5A5A5A
+        // CPU-only control: does a freed 64 KiB mmap page get reused by our next mmap?
+        if let sraw = mmap(nil, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0), sraw != MAP_FAILED {
+            memset(sraw, 0x11, size)
+            let urc = munmap(sraw, size)
+            if let praw = mmap(nil, psize, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0), praw != MAP_FAILED {
+                let words = praw.bindMemory(to: UInt32.self, capacity: psize / 4)
+                var reused = 0
+                for i in 0..<(psize / 4) { if words[i] == sPattern { reused += 1 } }
+                line("control(no Metal): munmapRC=\(urc) reused_0x11111111_words_in_P=\(reused)")
+                munmap(praw, psize)
+            } else {
+                line("control(no Metal): mmap P failed")
+            }
+        } else {
+            line("control(no Metal): mmap S failed")
+        }
+        guard let dev = MTLCreateSystemDefaultDevice() else { line("MTLCreateSystemDefaultDevice failed"); return s }
+        line("device=\(dev.name)")
+        let shader = """
+        #include <metal_stdlib>
+        using namespace metal;
+        kernel void write_pattern(device uint32_t *out [[buffer(0)]],
+                                  constant uint32_t &seed [[buffer(1)]],
+                                  uint gid [[thread_position_in_grid]]) {
+            uint32_t v = seed + gid;
+            for (uint i = 0; i < 30000; i++) {
+                out[gid] = v + i;
+            }
+        }
+        """
+        let lib: MTLLibrary
+        do { lib = try dev.makeLibrary(source: shader, options: nil) }
+        catch { line("makeLibrary failed: \(error)"); return s }
+        guard let fn = lib.makeFunction(name: "write_pattern") else { line("function missing"); return s }
+        let pipe: MTLComputePipelineState
+        do { pipe = try dev.makeComputePipelineState(function: fn) }
+        catch { line("pipeline failed: \(error)"); return s }
+        guard let q = dev.makeCommandQueue() else { line("makeCommandQueue failed"); return s }
+        let delaysUs: [UInt32] = [0, 100, 500, 2000, 0, 100, 500, 2000]
+        var staleHits = 0
+        var reusedAny = 0
+        for attempt in 1...attempts {
+            let delayUs = delaysUs[(attempt - 1) % delaysUs.count]
+            guard let sraw = mmap(nil, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0), sraw != MAP_FAILED else {
+                line("attempt \(attempt): mmap S failed"); continue
+            }
+            memset(sraw, 0x11, size)
+            guard let buf = dev.makeBuffer(bytesNoCopy: sraw, length: size, options: .storageModeShared, deallocator: nil) else {
+                line("attempt \(attempt): makeBuffer failed"); munmap(sraw, size); continue
+            }
+            guard let cb = q.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() else {
+                line("attempt \(attempt): command buffer failed"); munmap(sraw, size); continue
+            }
+            enc.setComputePipelineState(pipe)
+            enc.setBuffer(buf, offset: 0, index: 0)
+            var seed: UInt32 = 0x11111111
+            enc.setBytes(&seed, length: MemoryLayout<UInt32>.size, index: 1)
+            enc.dispatchThreads(MTLSize(width: size / 4, height: 1, depth: 1),
+                                threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            enc.endEncoding()
+            cb.commit()
+            if delayUs > 0 { usleep(delayUs) }
+            let unmapRC = munmap(sraw, size)
+            guard let praw = mmap(nil, psize, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0), praw != MAP_FAILED else {
+                line("attempt \(attempt): mmap P failed"); cb.waitUntilCompleted(); continue
+            }
+            let words = praw.bindMemory(to: UInt32.self, capacity: psize / 4)
+            var reused = 0
+            for i in 0..<(psize / 4) { if words[i] == sPattern { reused += 1 } }
+            if reused > 0 { reusedAny += 1 }
+            memset(praw, 0x5A, psize)
+            cb.waitUntilCompleted()
+            var changed = 0
+            for i in 0..<(psize / 4) { if words[i] != canary { changed += 1 } }
+            let status = cb.status == .completed ? "completed" : "status=\(cb.status.rawValue)"
+            if changed > 0 { staleHits += 1 }
+            line("attempt \(attempt): delay=\(delayUs)us unmapRC=\(unmapRC) \(status) reused_words=\(reused) changed_words_in_P=\(changed)")
+            munmap(praw, psize)
+            usleep(10000)
+        }
+        line("reusedAttempts=\(reusedAny)/\(attempts) staleHits=\(staleHits)/\(attempts)")
+        line("=== end GPU stale batch ===")
+        return s
     }
 
     private func collectGpuStaleTest(attempts: Int) -> String {
