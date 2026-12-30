@@ -9,6 +9,7 @@
 import SwiftUI
 import Foundation
 import Combine
+import Darwin
 
 // Verified from the 24A446 sptm payload (see research/FINDINGS.md).
 private let SP_H_TTBAT_LOCK: UInt64  = 0x60                 // byte lock
@@ -16,11 +17,14 @@ private let SP_H_SLOT_PTR: UInt64    = 0x78                 // ptr -> 16-byte sl
 private let SP_H_ENABLED: UInt64     = 0x80                 // enabled byte
 private let SP_H_COUNTERS: UInt64    = 0x82                 // byte counters (2 per ctx)
 private let SP_H_SHARED_PTR: UInt64  = 0x138                // ptr -> shared state_object
-private let SP_H_VERIFY_FLAG: UInt64 = 0x1a0
+private let SP_H_VERIFY_FLAG: UInt64 = 0x1a0                // byte flag checked at 0xaca90
+private let SP_H_VERIFY_SHIFT: UInt64 = 0x1a1               // shift used at 0xae394/0xacdc0 (live: 0x2a = 42)
 
 private let SP_ST_CTX_ID: UInt64     = 0x18                 // u16 ctx id
-private let SP_ST_TABLE: UInt64      = 0x20                 // 24-byte entries per ctx
+private let SP_ST_TABLE: UInt64      = 0x20                 // 24-byte entries per ctx (65 entries)
+private let SP_ST_TABLE_COUNT: Int   = 65
 private let SP_ST_IDLE_FLAG: UInt64  = 0x638                // RTK idle: 1 while idle
+private let SP_ST_Q640: UInt64       = 0x640                // qword between idle and misc
 private let SP_ST_MISC_FLAG: UInt64  = 0x648                // other RTK/SPTM flag
 private let SP_STATE_MAGIC: UInt64   = 0x4b1d000000000002  // at state+0 and state+8
 
@@ -41,23 +45,143 @@ private func spPageAligned(_ p: UInt64) -> Bool {
     return p >= 0xffff000000000000 && p < 0xfffffffffffff000 && (p & 0xfff) == 0
 }
 
+private struct SpSample: Equatable {
+    let lockByte: UInt64
+    let h80: UInt64
+    let ctxQ: UInt64
+    let idle: UInt64
+    let st640: UInt64
+    let misc: UInt64
+    let tableSig: String
+}
+
 final class SptmLabModel: ObservableObject {
     @Published var output: String = "Run Exploit in lara first, then press Read baseline."
     @Published var busy: Bool = false
+    @Published var canSample: Bool = false
+
+    private var hAddr: UInt64 = 0
+    private var stateAddr: UInt64 = 0
 
     private func kr(_ a: UInt64) -> UInt64 { ds_kread64(a) }
 
     func readBaseline() {
         if busy { return }
         busy = true
+        canSample = false
         output = "reading..."
         DispatchQueue.global(qos: .userInitiated).async {
             let text = self.collect()
+            let haveAddrs = (self.hAddr != 0 && self.stateAddr != 0)
+            DispatchQueue.main.async {
+                self.output = text
+                self.canSample = haveAddrs
+                self.busy = false
+            }
+        }
+    }
+
+    // Read-only transition sampler: polls the shared state and per-ctx table.
+    func sampleTransitions() {
+        if busy || !canSample || hAddr == 0 || stateAddr == 0 { return }
+        busy = true
+        output = "sampling (read-only, 10 s)..."
+        let h = hAddr
+        let st = stateAddr
+        DispatchQueue.global(qos: .userInitiated).async {
+            let text = self.collectTransitions(h: h, st: st, duration: 10.0, intervalMs: 100)
             DispatchQueue.main.async {
                 self.output = text
                 self.busy = false
             }
         }
+    }
+
+    private func snapshot(h: UInt64, st: UInt64) -> SpSample {
+        let lockByte = kr(h + SP_H_TTBAT_LOCK) & 0xff
+        let h80 = kr(h + SP_H_ENABLED)
+        let ctxQ = kr(st + SP_ST_CTX_ID)
+        let idle = kr(st + SP_ST_IDLE_FLAG) & 0xff
+        let st640 = kr(st + SP_ST_Q640)
+        let misc = kr(st + SP_ST_MISC_FLAG) & 0xff
+        var sig = ""
+        for i in 0..<SP_ST_TABLE_COUNT {
+            let a = st + SP_ST_TABLE + UInt64(i) * 24
+            let e0 = kr(a)
+            let e1 = kr(a + 8)
+            let e2 = kr(a + 16)
+            if (e0 & 0xffffffff) != 0 || e1 != 0 || e2 != 0 {
+                sig += String(format: "%02d:%08llx:%012llx:%012llx ", i, e0 & 0xffffffff, e1 & 0xffffffffffff, e2 & 0xffffffffffff)
+            }
+        }
+        if sig.isEmpty { sig = "none" }
+        return SpSample(lockByte: lockByte, h80: h80, ctxQ: ctxQ, idle: idle,
+                        st640: st640, misc: misc, tableSig: sig)
+    }
+
+    private func sampleLine(_ t: Double, _ s: SpSample) -> String {
+        return String(format: "t=+%6.3fs lock=%02llx h80=%016llx ctxQ=%016llx idle=%02llx st640=%016llx misc=%02llx active=[%@]",
+                      t, s.lockByte, s.h80, s.ctxQ, s.idle, s.st640, s.misc, s.tableSig)
+    }
+
+    private func collectTransitions(h: UInt64, st: UInt64, duration: Double, intervalMs: UInt64) -> String {
+        var out = ""
+        func line(_ t: String) { out += t + "\n" }
+
+        line("=== SPTM Lab RO sampler (read-only, no writes, no GPU trigger) ===")
+        line(String(format: "H=%@ state=%@ duration=%.1fs interval=%llums", spHex(h), spHex(st), duration, intervalMs))
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        let start = snapshot(h: h, st: st)
+        var prev = start
+        var transitions = 1
+        var samples = 0
+        var lockSeen: Set<UInt64> = [start.lockByte]
+        var h80Seen: Set<UInt64> = [start.h80]
+        var ctxSeen: Set<UInt64> = [start.ctxQ]
+        var idleSeen: Set<UInt64> = [start.idle]
+        var miscSeen: Set<UInt64> = [start.misc]
+        var activeEver: Set<String> = []
+        if start.tableSig != "none" { activeEver.insert(start.tableSig) }
+
+        line("")
+        line("--- transitions ---")
+        line(sampleLine(0.0, start))
+
+        while true {
+            let now = DispatchTime.now().uptimeNanoseconds
+            let elapsed = Double(now - t0) / 1_000_000_000.0
+            if elapsed >= duration { break }
+            usleep(UInt32(intervalMs * 1000))
+            let cur = snapshot(h: h, st: st)
+            samples += 1
+            lockSeen.insert(cur.lockByte)
+            h80Seen.insert(cur.h80)
+            ctxSeen.insert(cur.ctxQ)
+            idleSeen.insert(cur.idle)
+            miscSeen.insert(cur.misc)
+            if cur.tableSig != "none" { activeEver.insert(cur.tableSig) }
+            if cur != prev {
+                let t = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000_000.0
+                line(sampleLine(t, cur))
+                transitions += 1
+                prev = cur
+            }
+        }
+
+        let total = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000_000.0
+        let last = snapshot(h: h, st: st)
+        line("")
+        line("--- summary ---")
+        line(String(format: "elapsed=%.3fs polls=%d transitions=%d", total, samples, transitions))
+        line("lockSeen  = " + lockSeen.sorted().map { String(format: "%02llx", $0) }.joined(separator: ","))
+        line("h80Seen   = " + h80Seen.sorted().map { spHex($0) }.joined(separator: ","))
+        line("ctxSeen   = " + ctxSeen.sorted().map { spHex($0) }.joined(separator: ","))
+        line("idleSeen  = " + idleSeen.sorted().map { String(format: "%02llx", $0) }.joined(separator: ","))
+        line("miscSeen  = " + miscSeen.sorted().map { String(format: "%02llx", $0) }.joined(separator: ","))
+        line("activeEver = " + (activeEver.isEmpty ? "none" : Array(activeEver).sorted().joined(separator: " | ")))
+        line("final: " + sampleLine(total, last))
+        line("=== end sampler ===")
+        return out
     }
 
     private func collect() -> String {
@@ -163,15 +287,15 @@ final class SptmLabModel: ObservableObject {
         let slotsPtr   = kr(h + SP_H_SLOT_PTR)
         let enabledQ   = kr(h + SP_H_ENABLED)
         let sharedPtr  = chosenShared
-        let verifyQ    = kr(h + SP_H_VERIFY_FLAG)
-        let verifyByte = verifyQ & 0xff
+        let verifyFlag = kr(h + SP_H_VERIFY_FLAG) & 0xff
+        let verifyShift = kr(h + SP_H_VERIFY_SHIFT) & 0xff
 
         line("")
         line("ttbat_lock(H+0x60)  = \(spHex(lockWord))")
         line("slots_ptr(H+0x78)   = \(spHex(slotsPtr))")
-        line("enabled qword(H+0x80) = \(spHex(enabledQ))")
+        line("enabled qword(H+0x80) = \(spHex(enabledQ))  bit0=\(enabledQ & 1)")
         line("shared_state(H+0x138) = \(spHex(sharedPtr))")
-        line("verify(H+0x1a0 qword) = \(spHex(verifyQ))  byte=\(spHex(verifyByte))")
+        line("verify flag(H+0x1a0) = \(spHex(verifyFlag))  shift(H+0x1a1) = \(spHex(verifyShift))")
 
         // --- slots ---
         if spPlausible(slotsPtr) {
@@ -219,6 +343,9 @@ final class SptmLabModel: ObservableObject {
 
         line("")
         line("=== end baseline ===")
+        // Stash resolved pointers for the read-only sampler (only used after this returns).
+        self.hAddr = h
+        self.stateAddr = sharedPtr
         return s
     }
 }
@@ -229,7 +356,7 @@ struct SptmLabView: View {
     var body: some View {
         NavigationView {
             VStack(spacing: 8) {
-                HStack {
+                HStack(spacing: 8) {
                     Button {
                         model.readBaseline()
                     } label: {
@@ -238,8 +365,16 @@ struct SptmLabView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(model.busy)
+                    Button {
+                        model.sampleTransitions()
+                    } label: {
+                        Label("Sample 10s", systemImage: "waveform.path.ecg")
+                            .font(.headline)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(model.busy || !model.canSample)
                     Spacer()
-                    Text(model.busy ? "reading…" : "read-only")
+                    Text(model.busy ? "working…" : "read-only")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
