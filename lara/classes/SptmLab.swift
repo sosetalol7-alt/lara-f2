@@ -55,6 +55,19 @@ private struct SpSample: Equatable {
     let tableSig: String
 }
 
+private struct SpFastSample: Equatable {
+    let lockByte: UInt64
+    let h80: UInt64
+    let ctxQ: UInt64
+    let idle: UInt64
+    let st640: UInt64
+    let misc: UInt64
+    let e0: UInt64
+    let e1: UInt64
+    let e2: UInt64
+    let e0b: UInt64
+}
+
 final class SptmLabModel: ObservableObject {
     @Published var output: String = "Run Exploit in lara first, then press Read baseline."
     @Published var busy: Bool = false
@@ -95,6 +108,170 @@ final class SptmLabModel: ObservableObject {
                 self.busy = false
             }
         }
+    }
+
+    // Read-only tight-loop sampler focused on the last table entry (ctx 64),
+    // which showed live payload changes during the first 10 s sample.
+    func fastSample() {
+        if busy || !canSample || hAddr == 0 || stateAddr == 0 { return }
+        busy = true
+        output = "fast sampling (read-only, 5 s)..."
+        let h = hAddr
+        let st = stateAddr
+        DispatchQueue.global(qos: .userInitiated).async {
+            let text = self.collectFast(h: h, st: st, duration: 5.0)
+            DispatchQueue.main.async {
+                self.output = text
+                self.busy = false
+            }
+        }
+    }
+
+    private func fastSnapshot(h: UInt64, st: UInt64) -> SpFastSample {
+        let lockByte = kr(h + SP_H_TTBAT_LOCK) & 0xff
+        let h80 = kr(h + SP_H_ENABLED)
+        let ctxQ = kr(st + SP_ST_CTX_ID)
+        let idle = kr(st + SP_ST_IDLE_FLAG) & 0xff
+        let st640 = kr(st + SP_ST_Q640)
+        let misc = kr(st + SP_ST_MISC_FLAG) & 0xff
+        let a = st + SP_ST_TABLE + UInt64(SP_ST_TABLE_COUNT - 1) * 24
+        let e0 = kr(a)
+        let e1 = kr(a + 8)
+        let e2 = kr(a + 16)
+        let e0b = kr(a)
+        return SpFastSample(lockByte: lockByte, h80: h80, ctxQ: ctxQ, idle: idle,
+                            st640: st640, misc: misc, e0: e0, e1: e1, e2: e2, e0b: e0b)
+    }
+
+    private func fastLine(_ t: Double, _ n: Int, _ s: SpFastSample) -> String {
+        return String(format: "t=+%7.4fs n=%d lock=%02llx h80=%016llx ctxQ=%016llx idle=%02llx st640=%016llx misc=%02llx e64[0]=%016llx e64[1]=%016llx e64[2]=%016llx e64[0]b=%016llx",
+                      t, n, s.lockByte, s.h80, s.ctxQ, s.idle, s.st640, s.misc, s.e0, s.e1, s.e2, s.e0b)
+    }
+
+    private func fullTableScan(st: UInt64) -> (sig: String, statusSig: String) {
+        var sig = ""
+        var statusSig = ""
+        for i in 0..<SP_ST_TABLE_COUNT {
+            let a = st + SP_ST_TABLE + UInt64(i) * 24
+            let e0 = kr(a)
+            let e1 = kr(a + 8)
+            let e2 = kr(a + 16)
+            let st32 = e0 & 0xffffffff
+            if st32 != 0 {
+                statusSig += String(format: "%02d:%08llx ", i, st32)
+            }
+            if st32 != 0 || e1 != 0 || e2 != 0 {
+                sig += String(format: "%02d:%08llx:%012llx:%012llx ", i, st32, e1 & 0xffffffffffff, e2 & 0xffffffffffff)
+            }
+        }
+        if sig.isEmpty { sig = "none" }
+        if statusSig.isEmpty { statusSig = "none" }
+        return (sig, statusSig)
+    }
+
+    private func collectFast(h: UInt64, st: UInt64, duration: Double) -> String {
+        var out = ""
+        func line(_ t: String) { out += t + "\n" }
+
+        line("=== SPTM Lab FAST sampler (read-only, no writes, no GPU trigger) ===")
+        line(String(format: "H=%@ state=%@ duration=%.1fs (tight loop, no sleep)", spHex(h), spHex(st), duration))
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        let start = fastSnapshot(h: h, st: st)
+        var prev = start
+        var iterations = 0
+        var transitions = 0
+        var printed = 0
+        var statusEvents = 0
+        let maxPrinted = 160
+
+        var lockSeen: Set<UInt64> = [start.lockByte]
+        var h80Seen: Set<UInt64> = [start.h80]
+        var ctxSeen: Set<UInt64> = [start.ctxQ]
+        var idleSeen: Set<UInt64> = [start.idle]
+        var miscSeen: Set<UInt64> = [start.misc]
+        var e64StatusSeen: Set<UInt64> = []
+        var e64PayloadSeen: Set<String> = []
+        var fullSigs: Set<String> = []
+        var nonzeroStatusSeen: Set<String> = []
+
+        func noteStatus(_ s: SpFastSample) {
+            let stA = s.e0 & 0xffffffff
+            let stB = s.e0b & 0xffffffff
+            e64StatusSeen.insert(stA)
+            e64StatusSeen.insert(stB)
+            if stA != 0 || stB != 0 { statusEvents += 1 }
+        }
+        func notePayload(_ s: SpFastSample) {
+            e64PayloadSeen.insert(String(format: "%012llx/%012llx", s.e1 & 0xffffffffffff, s.e2 & 0xffffffffffff))
+        }
+        noteStatus(start)
+        notePayload(start)
+
+        line("")
+        line("--- fast transitions (status/ctx/idle/lock/e64 payload) ---")
+        line(fastLine(0.0, 0, start))
+
+        var nextFullScan = t0
+        var lastFullSig = ""
+        while true {
+            let now = DispatchTime.now().uptimeNanoseconds
+            let elapsed = Double(now - t0) / 1_000_000_000.0
+            if elapsed >= duration { break }
+            iterations += 1
+            let cur = fastSnapshot(h: h, st: st)
+            lockSeen.insert(cur.lockByte)
+            h80Seen.insert(cur.h80)
+            ctxSeen.insert(cur.ctxQ)
+            idleSeen.insert(cur.idle)
+            miscSeen.insert(cur.misc)
+            noteStatus(cur)
+            notePayload(cur)
+
+            if now >= nextFullScan {
+                let scan = fullTableScan(st: st)
+                fullSigs.insert(scan.sig)
+                if scan.statusSig != "none" { nonzeroStatusSeen.insert(scan.statusSig) }
+                if scan.sig != lastFullSig {
+                    lastFullSig = scan.sig
+                    if printed < maxPrinted {
+                        let t = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000_000.0
+                        line(String(format: "t=+%7.4fs FULL-TABLE-SCAN status=%@ sig=%@", t, scan.statusSig == "none" ? "none" : scan.statusSig, scan.sig))
+                        printed += 1
+                    }
+                }
+                nextFullScan = now + 50_000_000 // 50 ms
+            }
+
+            if cur != prev {
+                let t = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000_000.0
+                transitions += 1
+                if printed < maxPrinted {
+                    line(fastLine(t, iterations, cur))
+                    printed += 1
+                }
+                prev = cur
+            }
+        }
+
+        let total = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000_000.0
+        let last = fastSnapshot(h: h, st: st)
+        noteStatus(last)
+        notePayload(last)
+        line("")
+        line("--- summary ---")
+        line(String(format: "elapsed=%.3fs iterations=%d transitions=%d statusEvents(e64 nonzero)=%d printedLines=%d", total, iterations, transitions, statusEvents, printed))
+        line("lockSeen  = " + lockSeen.sorted().map { String(format: "%02llx", $0) }.joined(separator: ","))
+        line("idleSeen  = " + idleSeen.sorted().map { String(format: "%02llx", $0) }.joined(separator: ","))
+        line("ctxSeen   = " + ctxSeen.sorted().map { spHex($0) }.joined(separator: ","))
+        line("miscSeen  = " + miscSeen.sorted().map { String(format: "%02llx", $0) }.joined(separator: ","))
+        line("h80Seen   = " + h80Seen.sorted().map { spHex($0) }.joined(separator: ","))
+        line("e64StatusSeen = " + e64StatusSeen.sorted().map { String(format: "%08llx", $0) }.joined(separator: ","))
+        line("e64PayloadSeen = " + Array(e64PayloadSeen).sorted().joined(separator: " | "))
+        line("fullSigsSeen = " + Array(fullSigs).sorted().joined(separator: " | "))
+        line("nonzeroStatusSeen = " + (nonzeroStatusSeen.isEmpty ? "none" : Array(nonzeroStatusSeen).sorted().joined(separator: " | ")))
+        line("final: " + fastLine(total, iterations, last))
+        line("=== end fast sampler ===")
+        return out
     }
 
     private func snapshot(h: UInt64, st: UInt64) -> SpSample {
@@ -356,27 +533,40 @@ struct SptmLabView: View {
     var body: some View {
         NavigationView {
             VStack(spacing: 8) {
-                HStack(spacing: 8) {
-                    Button {
-                        model.readBaseline()
-                    } label: {
-                        Label("Read baseline", systemImage: "eye")
-                            .font(.headline)
+                VStack(spacing: 6) {
+                    HStack(spacing: 8) {
+                        Button {
+                            model.readBaseline()
+                        } label: {
+                            Label("Read baseline", systemImage: "eye")
+                                .font(.headline)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(model.busy)
+                        Button {
+                            model.sampleTransitions()
+                        } label: {
+                            Label("Sample 10s", systemImage: "waveform.path.ecg")
+                                .font(.headline)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(model.busy || !model.canSample)
+                        Spacer()
                     }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(model.busy)
-                    Button {
-                        model.sampleTransitions()
-                    } label: {
-                        Label("Sample 10s", systemImage: "waveform.path.ecg")
-                            .font(.headline)
+                    HStack(spacing: 8) {
+                        Button {
+                            model.fastSample()
+                        } label: {
+                            Label("Fast 5s (ctx64)", systemImage: "bolt")
+                                .font(.headline)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(model.busy || !model.canSample)
+                        Spacer()
+                        Text(model.busy ? "working…" : "read-only")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
                     }
-                    .buttonStyle(.bordered)
-                    .disabled(model.busy || !model.canSample)
-                    Spacer()
-                    Text(model.busy ? "working…" : "read-only")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
                 }
                 .padding(.horizontal)
 
