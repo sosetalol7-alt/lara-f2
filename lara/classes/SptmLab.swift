@@ -135,12 +135,19 @@ final class SptmLabModel: ObservableObject {
     // state+0x638=1, then unlock wakes it (msg3 clears it).
     func lockProbe() {
         if busy || !canSample || hAddr == 0 || stateAddr == 0 { return }
+        // Force lara's own silent-audio Keep Alive on for the probe so the process is
+        // not suspended when the screen locks. toggleka() logs "(ka) enabled keepalive".
+        if !kaenabled { toggleka() }
+        guard kaenabled else {
+            output = "lock probe aborted: could not enable Keep Alive audio session (kaenabled=false).\nCheck lara Settings → Keep Alive and try again."
+            return
+        }
         busy = true
-        output = "lock-screen idle probe started (20 s) — lock the phone now, wait ~8 s, then unlock."
+        output = "lock-screen idle probe started (20 s, keepalive on) — lock the phone now, wait ~8 s, then unlock."
         let h = hAddr
         let st = stateAddr
         DispatchQueue.global(qos: .userInitiated).async {
-            let text = self.collectFast(h: h, st: st, duration: 20.0)
+            let text = self.collectFast(h: h, st: st, duration: 20.0, headerNote: " keepalive=1")
             DispatchQueue.main.async {
                 self.output = text
                 self.busy = false
@@ -252,12 +259,12 @@ final class SptmLabModel: ObservableObject {
         return (sig, statusSig)
     }
 
-    private func collectFast(h: UInt64, st: UInt64, duration: Double) -> String {
+    private func collectFast(h: UInt64, st: UInt64, duration: Double, headerNote: String = "") -> String {
         var out = ""
         func line(_ t: String) { out += t + "\n" }
 
         line("=== SPTM Lab FAST sampler (read-only, no writes, no GPU trigger) ===")
-        line(String(format: "H=%@ state=%@ duration=%.1fs (tight loop, no sleep)", spHex(h), spHex(st), duration))
+        line(String(format: "H=%@ state=%@ duration=%.1fs (tight loop, no sleep)%@", spHex(h), spHex(st), duration, headerNote))
         let t0 = DispatchTime.now().uptimeNanoseconds
         let start = fastSnapshot(h: h, st: st)
         var prev = start
