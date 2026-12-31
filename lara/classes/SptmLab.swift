@@ -248,6 +248,46 @@ final class SptmLabModel: ObservableObject {
         }
     }
 
+    func physMachOScan() {
+        if busy { return }
+        busy = true
+        output = "scanning PTOV physical ranges for Mach-O headers (read-only)..."
+        DispatchQueue.global(qos: .userInitiated).async {
+            var s = "=== PTOV physical Mach-O header scan (read-only) ===\n"
+            let n = Int(ds_ptov_count())
+            s += "ptov_entries=\(n)\n"
+            var totalPages: UInt64 = 0
+            var hits = 0
+            for i in 0..<max(0, n) {
+                var pa: UInt64 = 0
+                var va: UInt64 = 0
+                var pages: UInt32 = 0
+                if ds_ptov_entry(Int32(i), &pa, &va, &pages) != 0 { continue }
+                for p in 0..<UInt64(pages) {
+                    let addr = va + (p << 14)
+                    let q = ds_kread64(addr)
+                    totalPages += 1
+                    if (q & 0xffffffff) == 0xfeedfacf {
+                        let q1 = ds_kread64(addr + 8)
+                        let q2 = ds_kread64(addr + 16)
+                        let q3 = ds_kread64(addr + 24)
+                        let candPa = pa + (p << 14)
+                        s += String(format: "  HIT pa=%@ va=%@ q0=%@ q1=%@ q2=%@ q3=%@\n", spHex(candPa), spHex(addr), spHex(q), spHex(q1), spHex(q2), spHex(q3))
+                        hits += 1
+                        if hits >= 100 { break }
+                    }
+                }
+                if hits >= 100 { break }
+            }
+            s += "scanned_pages=\(totalPages) macho_hits=\(hits)\n"
+            s += "=== end Mach-O scan ===\n"
+            DispatchQueue.main.async {
+                self.output = s
+                self.busy = false
+            }
+        }
+    }
+
     func ptovDump() {
         if busy { return }
         busy = true
@@ -1098,6 +1138,14 @@ struct SptmLabView: View {
                             model.vmLedgerDump()
                         } label: {
                             Label("VM ledger", systemImage: "list.number")
+                                .font(.headline)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(model.busy)
+                        Button {
+                            model.physMachOScan()
+                        } label: {
+                            Label("Mach-O scan", systemImage: "magnifyingglass")
                                 .font(.headline)
                         }
                         .buttonStyle(.bordered)
