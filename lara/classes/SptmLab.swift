@@ -210,6 +210,16 @@ final class SptmLabModel: ObservableObject {
                 ("cf2_740", 0xfffffff007cf2740),
                 ("cf2_748", 0xfffffff007cf2748),
                 ("cf2_750", 0xfffffff007cf2750),
+                ("pf_cf2020", 0xfffffff007cf2020),
+                ("pf_cf5004", 0xfffffff007cf5004),
+                ("pf_cf5020", 0xfffffff007cf5020),
+                ("pf_b33d100", 0xfffffff00b33d100),
+                ("pf_b33d108", 0xfffffff00b33d108),
+                ("pf_d9206c", 0xfffffff007d9206c),
+                ("pci_b300000", 0xfffffff00b300000),
+                ("pci_b31c004", 0xfffffff00b31c004),
+                ("pci_b2e0088", 0xfffffff00b2e0088),
+                ("pci_b2e8004", 0xfffffff00b2e8004),
             ]
             var pageArray: UInt64 = 0
             for (name, a) in addrs {
