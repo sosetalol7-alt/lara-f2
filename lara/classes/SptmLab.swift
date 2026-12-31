@@ -193,6 +193,51 @@ final class SptmLabModel: ObservableObject {
         }
     }
 
+    func vmLedgerDump() {
+        if busy { return }
+        busy = true
+        output = "reading VM ledger globals (read-only)..."
+        DispatchQueue.global(qos: .userInitiated).async {
+            var s = "=== VM ledger probe (read-only) ===\n"
+            let slide = ds_get_kernel_slide()
+            s += "kernel_slide=\(spHex(slide))\n"
+            let addrs: [(String, UInt64)] = [
+                ("vm_pages_phys_base?", 0xfffffff007d501d8),
+                ("page_meta_ptr", 0xfffffff007d18010),
+                ("page_meta_7d18000", 0xfffffff007d18000),
+                ("cf2_71c", 0xfffffff007cf271c),
+                ("cf2_724", 0xfffffff007cf2724),
+                ("cf2_740", 0xfffffff007cf2740),
+                ("cf2_748", 0xfffffff007cf2748),
+                ("cf2_750", 0xfffffff007cf2750),
+            ]
+            var pageArray: UInt64 = 0
+            for (name, a) in addrs {
+                let v = ds_kread64(a + slide)
+                s += String(format: "  %s @%@ = %@\n", name, spHex(a + slide), spHex(v))
+                if name == "page_meta_ptr" { pageArray = v }
+            }
+            guard spPlausible(pageArray), pageArray != 0 else {
+                s += "page_meta_ptr not plausible; skipped vm_page dump\n"
+                DispatchQueue.main.async { self.output = s; self.busy = false }
+                return
+            }
+            s += "--- first 4 vm_page entries (stride 0x40) at \(spHex(pageArray)) ---\n"
+            for i in 0..<4 {
+                let base = pageArray + UInt64(i) * 0x40
+                var words: [UInt64] = []
+                for j in 0..<8 { words.append(ds_kread64(base + UInt64(j) * 8)) }
+                let line = words.enumerated().map { String(format: "+%02x=%@", $0.offset * 8, spHex($0.element)) }.joined(separator: " ")
+                s += String(format: "  page[%d] @%@: %@\n", i, spHex(base), line)
+            }
+            s += "=== end VM ledger probe ===\n"
+            DispatchQueue.main.async {
+                self.output = s
+                self.busy = false
+            }
+        }
+    }
+
     func ptovDump() {
         if busy { return }
         busy = true
@@ -1035,6 +1080,14 @@ struct SptmLabView: View {
                             model.ptovDump()
                         } label: {
                             Label("PTOV dump", systemImage: "map")
+                                .font(.headline)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(model.busy)
+                        Button {
+                            model.vmLedgerDump()
+                        } label: {
+                            Label("VM ledger", systemImage: "list.number")
                                 .font(.headline)
                         }
                         .buttonStyle(.bordered)
