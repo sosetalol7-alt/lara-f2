@@ -224,7 +224,7 @@ final class SptmLabModel: ObservableObject {
             var pageArray: UInt64 = 0
             for (name, a) in addrs {
                 let v = ds_kread64(a + slide)
-                s += String(format: "  %s @%@ = %@\n", name, spHex(a + slide), spHex(v))
+                s += String(format: "  %@ @%@ = %@\n", name, spHex(a + slide), spHex(v))
                 if name == "page_meta_ptr" { pageArray = v }
             }
             guard spPlausible(pageArray), pageArray != 0 else {
