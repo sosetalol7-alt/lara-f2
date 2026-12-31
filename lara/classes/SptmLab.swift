@@ -38,6 +38,11 @@ private let SP_SPTM_MACHO_BASE: UInt64         = 0xfffffff027004000
 private let SP_SPTM_REF_BASE: UInt64           = 0xfffffff027000000
 private let SP_SPTM_H_OFF: UInt64              = 0x921b8   // relative to REF_BASE (0x8e1b8 from Mach-O base)
 
+@_silgen_name("proc_listpids")
+private func sp_proc_listpids(_ type: UInt32, _ typeInfo: UInt32, _ buffer: UnsafeMutableRawPointer?, _ bufferSize: Int32) -> Int32
+@_silgen_name("proc_name")
+private func sp_proc_name(_ pid: Int32, _ buffer: UnsafeMutableRawPointer?, _ bufferSize: UInt32) -> Int32
+
 private func spHex(_ v: UInt64) -> String { String(format: "0x%016llx", v) }
 private func spPlausible(_ p: UInt64) -> Bool {
     // Observed 24A446 kernel/SPTM heap and image pointers all live in this slice
@@ -248,39 +253,87 @@ final class SptmLabModel: ObservableObject {
         }
     }
 
-    func physMachOScan() {
+    func dtdeviceProbe() {
         if busy { return }
         busy = true
-        output = "scanning PTOV physical ranges for Mach-O headers (read-only)..."
+        output = "checking dtdeviceinfod (read-only)..."
         DispatchQueue.global(qos: .userInitiated).async {
-            var s = "=== PTOV physical Mach-O header scan (read-only) ===\n"
-            let n = Int(ds_ptov_count())
-            s += "ptov_entries=\(n)\n"
-            var totalPages: UInt64 = 0
-            var hits = 0
-            for i in 0..<max(0, n) {
-                var pa: UInt64 = 0
-                var va: UInt64 = 0
-                var pages: UInt32 = 0
-                if ds_ptov_entry(Int32(i), &pa, &va, &pages) != 0 { continue }
-                for p in 0..<UInt64(pages) {
-                    let addr = va + (p << 14)
-                    let q = ds_kread64(addr)
-                    totalPages += 1
-                    if (q & 0xffffffff) == 0xfeedfacf {
-                        let q1 = ds_kread64(addr + 8)
-                        let q2 = ds_kread64(addr + 16)
-                        let q3 = ds_kread64(addr + 24)
-                        let candPa = pa + (p << 14)
-                        s += String(format: "  HIT pa=%@ va=%@ q0=%@ q1=%@ q2=%@ q3=%@\n", spHex(candPa), spHex(addr), spHex(q), spHex(q1), spHex(q2), spHex(q3))
-                        hits += 1
-                        if hits >= 100 { break }
+            var s = "=== dtdeviceinfod probe (read-only) ===\n"
+
+            // Unprivileged libproc enumeration.
+            var foundPIDs: [Int32] = []
+            let need = sp_proc_listpids(1, 0, nil, 0)
+            if need > 0 {
+                let capacity = Int(need) / MemoryLayout<pid_t>.size + 16
+                var pids = [pid_t](repeating: 0, count: capacity)
+                let got = pids.withUnsafeMutableBytes { raw -> Int32 in
+                    sp_proc_listpids(1, 0, raw.baseAddress, Int32(raw.count))
+                }
+                if got > 0 {
+                    let count = min(Int(got) / MemoryLayout<pid_t>.size, pids.count)
+                    for i in 0..<count {
+                        let pid = pids[i]
+                        if pid <= 1 { continue }
+                        var nameBuf = [CChar](repeating: 0, count: 64)
+                        let n = nameBuf.withUnsafeMutableBytes { raw -> Int32 in
+                            sp_proc_name(pid, raw.baseAddress, UInt32(raw.count))
+                        }
+                        if n > 0 {
+                            let nm = nameBuf.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+                            if nm == "dtdeviceinfod" { foundPIDs.append(Int32(pid)) }
+                        }
                     }
                 }
-                if hits >= 100 { break }
             }
-            s += "scanned_pages=\(totalPages) macho_hits=\(hits)\n"
-            s += "=== end Mach-O scan ===\n"
+            s += "libproc_pids_found=\(foundPIDs.count) \(foundPIDs.map { String($0) }.joined(separator: ","))\n"
+
+            let path = "/usr/libexec/dtdeviceinfod"
+            let rc = path.withCString { access($0, F_OK) }
+            let err = rc == 0 ? 0 : errno
+            s += "path=\(path) access=\(rc) errno=\(err)\n"
+
+            s += "krw_ready=\(ds_is_ready() ? 1 : 0)\n"
+            if ds_is_ready() {
+                let slide = ds_get_kernel_slide()
+                let proc = "dtdeviceinfod".withCString { procbyname($0) }
+                s += String(format: "offs pid=0x%x proc_ro=0x%x ucred=0x%x label=0x%x sandbox=0x%x\n",
+                            off_proc_p_pid, off_proc_p_proc_ro, off_proc_ro_p_ucred,
+                            off_ucred_cr_label, off_label_l_perpolicy_sandbox)
+                s += "kernel_slide=\(spHex(slide)) procbyname=\(spHex(proc))\n"
+                if proc != 0 && spPlausible(proc) {
+                    let kpid = ds_kread32(proc + UInt64(off_proc_p_pid))
+                    let task = proc_task(proc)
+                    let rawRO = ds_kread64(proc + UInt64(off_proc_p_proc_ro))
+                    let procRO = lara_profile_preserve_ptr(rawRO)
+                    s += "pid=\(kpid) task=\(spHex(task)) proc_ro_raw=\(spHex(rawRO)) proc_ro=\(spHex(procRO))\n"
+                    if lara_profile_is_kptr(procRO) {
+                        let rawUcred = ds_kread64(procRO + UInt64(off_proc_ro_p_ucred))
+                        let ucred = lara_profile_preserve_ptr(rawUcred)
+                        s += "ucred_raw=\(spHex(rawUcred)) ucred=\(spHex(ucred))\n"
+                        if lara_profile_is_kptr(ucred) {
+                            let uid = ds_kread32(ucred + 0x18)
+                            let ruid = ds_kread32(ucred + 0x1c)
+                            let svuid = ds_kread32(ucred + 0x20)
+                            s += "uid@0x18=\(uid) ruid@0x1c=\(ruid) svuid@0x20=\(svuid)\n"
+                            let labelOff = UInt64(off_ucred_cr_label)
+                            let rawLabel = labelOff != 0 ? ds_kread64(ucred + labelOff) : 0
+                            let label = lara_profile_preserve_ptr(rawLabel)
+                            s += "label_raw=\(spHex(rawLabel)) label=\(spHex(label))\n"
+                            if labelOff != 0 && lara_profile_is_kptr(label) && off_label_l_perpolicy_sandbox != 0 {
+                                let rawSandbox = ds_kread64(label + UInt64(off_label_l_perpolicy_sandbox))
+                                let sandbox = lara_profile_preserve_ptr(rawSandbox)
+                                let sentinel = (rawSandbox == UInt64.max || sandbox == UInt64.max) ? 1 : 0
+                                s += "sandbox_raw=\(spHex(rawSandbox)) sandbox=\(spHex(sandbox)) sentinel=\(sentinel)\n"
+                            }
+                        }
+                    }
+                } else {
+                    s += "dtdeviceinfod process not found in kernel allproc\n"
+                }
+            } else {
+                s += "KRW not ready; press Run Exploit first for kernel-backed check\n"
+            }
+            s += "=== end dtdeviceinfod probe ===\n"
             DispatchQueue.main.async {
                 self.output = s
                 self.busy = false
@@ -1143,9 +1196,9 @@ struct SptmLabView: View {
                         .buttonStyle(.bordered)
                         .disabled(model.busy)
                         Button {
-                            model.physMachOScan()
+                            model.dtdeviceProbe()
                         } label: {
-                            Label("Mach-O scan", systemImage: "magnifyingglass")
+                            Label("dtdevice probe", systemImage: "person.crop.circle")
                                 .font(.headline)
                         }
                         .buttonStyle(.bordered)
